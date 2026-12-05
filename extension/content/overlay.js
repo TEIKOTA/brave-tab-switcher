@@ -5,9 +5,8 @@
 //   拡張オリジンの iframe はストレージ分割の対象外なので、IndexedDB のサムネイルをそのまま読める。
 // - iframe とのやり取りは chrome.runtime / chrome.tabs のメッセージで行う
 //   （window.postMessage だとページ側のスクリプトにも見えてしまうため）。
-// - iframe が読み込まれてフォーカスを得るまでの間はページ側でキーを拾い、
-//   「修飾キーを離した」「Tab」「Enter」を溜めておいて読み込み後に渡す。
-//   これで、素早く押して離した場合も AltTab と同じく直前のタブへ切り替わる。
+// - iframe が読み込まれてフォーカスを得るまでのキー操作（修飾キーを離した・Shift・Tab・Enter・Esc）は、
+//   常駐している content/keywatch.js が拾って service worker 経由で UI に渡す。ここではキーを扱わない。
 
 (() => {
   // 拡張を再読み込みした後も古い版がページに残っていることがある。生きていなければ新しい版で置き換える
@@ -19,7 +18,6 @@
     /* 古い版の後始末に失敗しても続ける */
   }
 
-  const MODIFIERS = new Set(['Control', 'Alt', 'Meta']);
   // 一時的なデバッグログ（lib/debug.js の DEBUG と合わせて切り替える）
   const DEBUG = true;
   const dlog = (event, data) => {
@@ -31,60 +29,16 @@
       /* 拡張が再読み込みされた後など */
     }
   };
-  const keyInfo = (e) => ({ key: e.key, code: e.code, alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey, focusHost: iframeHasFocus(), ready });
   const Z_MAX = '2147483647';
 
   let host = null;
   let iframe = null;
   let nonce = null;
-  let ready = false;
-  let queue = [];
   let prevFocus = null;
-
-  function send(msg) {
-    const full = { ...msg, type: 'overlay:key', nonce };
-    if (ready) chrome.runtime.sendMessage(full).catch(() => {});
-    else queue.push(full);
-  }
 
   function iframeHasFocus() {
     // iframe は closed shadow root の中なので、フォーカス中は activeElement が host になる
     return document.activeElement === host;
-  }
-
-  function stop(e) {
-    e.preventDefault();
-    e.stopImmediatePropagation();
-  }
-
-  function onKeyDown(e) {
-    if (host) dlog('keydown', keyInfo(e));
-    if (!host || iframeHasFocus()) return;
-    if (MODIFIERS.has(e.key)) {
-      // 修飾キーが押し直された → 溜めていた「離した」は取り消す（Karabiner の一瞬の離し対策）
-      queue = queue.filter((m) => m.action !== 'release');
-      return;
-    }
-    if (e.key === 'Escape') {
-      stop(e);
-      close('escape');
-    } else if (e.key === 'Tab') {
-      // ⌥Q 自体はブラウザのショートカットとして background.js 側に届くので、ここでは数えない（二重送り防止）
-      stop(e);
-      send({ action: 'cycle', delta: e.shiftKey ? -1 : 1 });
-    } else if (e.key === 'Enter') {
-      stop(e);
-      send({ action: 'confirm' });
-    }
-  }
-
-  function onKeyUp(e) {
-    if (host) dlog('keyup', keyInfo(e));
-    if (!host || iframeHasFocus()) return;
-    if (MODIFIERS.has(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      dlog('release を送る/溜める', { ready, queued: queue.length });
-      send({ action: 'release' });
-    }
   }
 
   function onVisibility() {
@@ -94,13 +48,9 @@
   function onMessage(msg) {
     if (!host || !msg || msg.nonce !== nonce) return;
     if (msg.type === 'overlay:ready') {
-      dlog('overlay:ready 受信', { queued: queue.map((m) => m.action) });
-      ready = true;
+      dlog('overlay:ready 受信', { focusHost: iframeHasFocus() });
       // iframe が自分でフォーカスを取れていれば触らない（取り直すと一瞬 blur が起きるため）
       if (!iframeHasFocus()) iframe.focus();
-      const pending = queue;
-      queue = [];
-      for (const m of pending) chrome.runtime.sendMessage(m).catch(() => {});
     } else if (msg.type === 'overlay:close') {
       close('ui-requested');
     }
@@ -113,8 +63,6 @@
       return true;
     }
     nonce = n;
-    ready = false;
-    queue = [];
     prevFocus = document.activeElement;
 
     host = document.createElement('tab-switcher-overlay');
@@ -168,8 +116,6 @@
       }
     }
 
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('keyup', onKeyUp, true);
     document.addEventListener('visibilitychange', onVisibility);
     return true;
   }
@@ -177,14 +123,10 @@
   function close(reason = 'unknown') {
     if (!host) return;
     dlog('close', { reason });
-    window.removeEventListener('keydown', onKeyDown, true);
-    window.removeEventListener('keyup', onKeyUp, true);
     document.removeEventListener('visibilitychange', onVisibility);
     host.remove();
     host = null;
     iframe = null;
-    ready = false;
-    queue = [];
     chrome.runtime.sendMessage({ type: 'switcherClosed', nonce }).catch(() => {});
     if (document.visibilityState === 'visible' && prevFocus && typeof prevFocus.focus === 'function') {
       try {

@@ -12,6 +12,7 @@ async function init() {
   const s = await loadSettings();
   $('confirmOnRelease').checked = s.confirmOnRelease;
   $('scope').value = s.scope;
+  $('showDelayMs').value = s.showDelayMs;
   $('maxThumbnails').value = s.maxThumbnails;
   $('maxThumbnailMB').value = s.maxThumbnailMB;
   $('thumbnailWidth').value = s.thumbnailWidth;
@@ -30,12 +31,14 @@ $('save').addEventListener('click', async () => {
   const s = await saveSettings({
     confirmOnRelease: $('confirmOnRelease').checked,
     scope: $('scope').value,
+    showDelayMs: $('showDelayMs').value,
     maxThumbnails: $('maxThumbnails').value,
     maxThumbnailMB: $('maxThumbnailMB').value,
     thumbnailWidth: $('thumbnailWidth').value,
     refreshIntervalMin: $('refreshIntervalMin').value,
     maxAutoCapturesPerMinute: $('maxAutoCapturesPerMinute').value,
   });
+  $('showDelayMs').value = s.showDelayMs;
   $('maxThumbnails').value = s.maxThumbnails;
   $('maxThumbnailMB').value = s.maxThumbnailMB;
   $('thumbnailWidth').value = s.thumbnailWidth;

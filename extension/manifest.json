@@ -1,15 +1,37 @@
 {
   "manifest_version": 3,
   "name": "Tab Switcher Preview（試作）",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "最近使った順のタブをサムネイル付きで画面中央に一覧し、AltTab のように切り替える",
   "minimum_chrome_version": "127",
-  "permissions": ["tabs", "storage", "favicon", "scripting", "activeTab", "alarms", "idle"],
-  "host_permissions": ["<all_urls>"],
+  "permissions": [
+    "tabs",
+    "storage",
+    "favicon",
+    "scripting",
+    "activeTab",
+    "alarms",
+    "idle"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content/keywatch.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
   "action": {
     "default_title": "タブ切り替え（⌥Q）"
   },
@@ -19,18 +41,40 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["popup/popup.html"],
-      "matches": ["<all_urls>"]
+      "resources": [
+        "popup/popup.html"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
     }
   ],
   "commands": {
     "open-switcher": {
-      "suggested_key": { "default": "Alt+Q", "mac": "Alt+Q" },
-      "description": "タブ切り替えを開く／次のタブへ"
+      "suggested_key": {
+        "default": "Alt+Q",
+        "mac": "Alt+Q"
+      },
+      "description": "タブ切り替えを開く／次のタブへ（押したまま Shift 単独で前へ）"
     },
     "open-switcher-reverse": {
-      "suggested_key": { "default": "Alt+Shift+Q", "mac": "Alt+Shift+Q" },
-      "description": "タブ切り替えを開く／前のタブへ"
+      "suggested_key": {
+        "default": "Alt+Shift+Q",
+        "mac": "Alt+Shift+Q"
+      },
+      "description": "タブ切り替えを開く／前のタブへ（補助）"
+    },
+    "open-switcher-ctrl": {
+      "suggested_key": {
+        "mac": "MacCtrl+Q"
+      },
+      "description": "［Karabiner 用］タブ切り替えを開く／次のタブへ（⌃Q）"
+    },
+    "open-switcher-ctrl-reverse": {
+      "suggested_key": {
+        "mac": "MacCtrl+Shift+Q"
+      },
+      "description": "［Karabiner 用］タブ切り替えを開く／前のタブへ（⌃⇧Q）"
     }
   }
 }

@@ -1,35 +1,23 @@
 {
-  "title": "Brave: Ctrl+Tab をタブ切り替え拡張（Option+Q）に付け替え",
+  "title": "Brave: Ctrl+Tab をタブ切り替え拡張（Ctrl+Q）に付け替え",
   "rules": [
     {
-      "description": "Brave の中だけ Ctrl+Tab → Option+Q、Ctrl+Shift+Tab → Option+Shift+Q",
+      "description": "Brave の中だけ Ctrl+Tab → Ctrl+Q、Ctrl+Shift+Tab → Ctrl+Shift+Q（修飾キーは Ctrl のまま）",
       "manipulators": [
         {
           "type": "basic",
-          "from": {
-            "key_code": "tab",
-            "modifiers": { "mandatory": ["control", "shift"] }
-          },
-          "to": [{ "key_code": "q", "modifiers": ["left_option", "left_shift"] }],
+          "from": { "key_code": "tab", "modifiers": { "mandatory": ["control", "shift"] } },
+          "to": [{ "key_code": "q", "modifiers": ["left_control", "left_shift"] }],
           "conditions": [
-            {
-              "type": "frontmost_application_if",
-              "bundle_identifiers": ["^com\\.brave\\.Browser(\\.beta|\\.nightly)?$"]
-            }
+            { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.brave\\.Browser(\\.beta|\\.nightly)?$"] }
           ]
         },
         {
           "type": "basic",
-          "from": {
-            "key_code": "tab",
-            "modifiers": { "mandatory": ["control"] }
-          },
-          "to": [{ "key_code": "q", "modifiers": ["left_option"] }],
+          "from": { "key_code": "tab", "modifiers": { "mandatory": ["control"] } },
+          "to": [{ "key_code": "q", "modifiers": ["left_control"] }],
           "conditions": [
-            {
-              "type": "frontmost_application_if",
-              "bundle_identifiers": ["^com\\.brave\\.Browser(\\.beta|\\.nightly)?$"]
-            }
+            { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.brave\\.Browser(\\.beta|\\.nightly)?$"] }
           ]
         }
       ]

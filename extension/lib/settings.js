@@ -3,6 +3,9 @@
 export const DEFAULT_SETTINGS = Object.freeze({
   /** 修飾キー（Ctrl / Alt / Cmd）を全部離したら選択中のタブに切り替える */
   confirmOnRelease: true,
+  /** ショートカットを押してから UI を出すまでの遅延（ms）。それより前に修飾キーを離したら
+   *  UI を出さずに直前のタブへ切り替える。0 で遅延なし。根拠は README の「表示の遅延」 */
+  showDelayMs: 800,
   /** 'all' = 全ウィンドウのタブ / 'currentWindow' = いまのウィンドウだけ */
   scope: 'all',
   /** サムネイル保存件数の上限 */
@@ -28,6 +31,7 @@ export function sanitizeSettings(raw = {}) {
   const d = DEFAULT_SETTINGS;
   return {
     confirmOnRelease: typeof raw.confirmOnRelease === 'boolean' ? raw.confirmOnRelease : d.confirmOnRelease,
+    showDelayMs: clampInt(raw.showDelayMs, 0, 3000, d.showDelayMs),
     scope: raw.scope === 'currentWindow' ? 'currentWindow' : 'all',
     maxThumbnails: clampInt(raw.maxThumbnails, 10, 5000, d.maxThumbnails),
     maxThumbnailMB: clampInt(raw.maxThumbnailMB, 1, 1000, d.maxThumbnailMB),

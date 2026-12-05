@@ -19,6 +19,7 @@
     <fieldset>
       <legend>操作</legend>
       <label><input type="checkbox" id="confirmOnRelease" /> 修飾キー（Ctrl / Option / Cmd）を離したら、選択中のタブに切り替える</label>
+      <label>ショートカットを押してから一覧を出すまで <input type="number" id="showDelayMs" min="0" max="3000" step="50" /> ミリ秒（それより前に離したら一覧を出さずに直前のタブへ。0 で遅延なし）</label>
       <label>
         対象のタブ
         <select id="scope">

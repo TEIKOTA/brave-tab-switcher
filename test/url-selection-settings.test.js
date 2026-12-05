@@ -112,4 +112,8 @@ test('sanitizeSettings: 既定値の補完と範囲の丸め', () => {
   assert.equal(sanitizeSettings({ refreshIntervalMin: 0 }).refreshIntervalMin, 0, '0 = 定期更新オフを保つ');
   assert.equal(sanitizeSettings({ refreshIntervalMin: 999 }).refreshIntervalMin, 60);
   assert.equal(sanitizeSettings({ maxAutoCapturesPerMinute: 0 }).maxAutoCapturesPerMinute, 1);
+  assert.equal(DEFAULT_SETTINGS.showDelayMs, 800);
+  assert.equal(sanitizeSettings({ showDelayMs: 0 }).showDelayMs, 0, '0 = 遅延なし');
+  assert.equal(sanitizeSettings({ showDelayMs: 99999 }).showDelayMs, 3000);
+  assert.equal(sanitizeSettings({ showDelayMs: 'x' }).showDelayMs, 800);
 });

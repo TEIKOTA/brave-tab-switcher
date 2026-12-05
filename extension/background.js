@@ -8,6 +8,7 @@ import { isCapturableUrl, isInjectableUrl, stripHash } from './lib/url.js';
 import { fitSize, planEviction } from './lib/thumbs.js';
 import { shouldCapture, isAutomatic, consumeBudget, pickPeriodicTargets } from './lib/refresh.js';
 import { centerRect } from './lib/geometry.js';
+import { newLaunch, reducePending, foldIntoLaunch, quickSwitchIndex, isLive } from './lib/session.js';
 import { loadSettings } from './lib/settings.js';
 import { putThumb, getThumb, listMeta, deleteKeys } from './lib/thumb-store.js';
 import { DEBUG, DEBUG_LOG_KEY, MAX_ENTRIES } from './lib/debug.js';
@@ -27,8 +28,6 @@ const CAPTURE_DELAY_ON_CHANGE_MS = 1500;
 const PRE_OPEN_CAPTURE_TIMEOUT_MS = 150;
 /** content script の差し込みに待つ上限。過ぎたら中央の別ウィンドウで開く */
 const OVERLAY_INJECT_TIMEOUT_MS = 500;
-/** 開いている途中（UI がまだ応答できない間）の打鍵を「開く」ではなく「次へ」として溜める期間 */
-const LAUNCH_TTL_MS = 3000;
 /** オーバーレイ表示中はそのタブを撮らない（写り込み防止）。閉じた通知が来なかった場合の保険の期限 */
 const OVERLAY_FLAG_TTL_MS = 2 * 60 * 1000;
 /** 定期更新で 1 回に撮るウィンドウ数の上限 */
@@ -240,18 +239,31 @@ async function refreshVisibleTabs() {
 }
 
 // ---------------------------------------------------------------------------
-// 切り替え UI を開く（必ず画面中央）
+// 切り替えの 1 回分（launch）: ショートカット → （表示の遅延）→ UI を中央に出す → 確定
+// 状態は storage.session の "launch" に置き、遷移は lib/session.js の純粋関数で決める。
+// ショートカット・ページ側のキー（keywatch）・遅延タイマー・UI からの問い合わせは
+// すべて 1 本の Promise チェーンで直列に処理する（順序が入れ替わると状態が壊れるため）。
 // ---------------------------------------------------------------------------
 
-let openChain = Promise.resolve();
+let sessionChain = Promise.resolve();
+let delayTimer = null;
 
-function requestOpen(reverse, invokedTab) {
-  openChain = openChain
-    .then(() => openSwitcher(reverse, invokedTab))
-    .catch(async (e) => {
-      console.error('[tab-switcher] open failed', e);
-      await chrome.storage.session.remove('launch');
-    });
+function enqueueSession(label, fn) {
+  const p = sessionChain.then(fn);
+  sessionChain = p.catch((e) => {
+    console.error(`[tab-switcher] ${label} failed`, e);
+    blog('session: 例外', { label, error: String(e?.message || e) });
+  });
+  return p;
+}
+
+async function getLaunch() {
+  const { launch } = await chrome.storage.session.get('launch');
+  return launch ?? null;
+}
+
+async function setLaunch(launch) {
+  await chrome.storage.session.set({ launch });
 }
 
 async function activeTabOfWindow(windowId) {
@@ -259,29 +271,63 @@ async function activeTabOfWindow(windowId) {
   return tab ?? null;
 }
 
-async function openSwitcher(reverse, invokedTab) {
+/** ショートカット・ツールバーのボタン */
+function requestOpen(reverse, invokedTab) {
+  enqueueSession('command', () => handleCommand(reverse, invokedTab));
+}
+
+async function handleCommand(reverse, invokedTab) {
   const delta = reverse ? -1 : 1;
+  const current = await getLaunch();
+  if (isLive(current, Date.now())) {
+    blog('command: 進行中の launch に渡す', { phase: current.phase, delta });
+    if (await dispatch(current, { type: 'command', delta })) return;
+    blog('command: UI が応答しないので新しく開く');
+  }
+  await startLaunch(reverse, invokedTab);
+}
 
-  // 1. もう UI が動いていれば「次へ / 前へ」だけ伝える
-  try {
-    const res = await chrome.runtime.sendMessage({ type: 'cycle', delta });
-    if (res?.ok) {
-      blog('open: UI が開いているので cycle を送った', { delta });
-      return;
+/** 進行中の launch にイベントを渡す。UI が応答せず渡せなかったら false */
+async function dispatch(launch, ev) {
+  if (launch.phase === 'pending') {
+    const r = reducePending(launch, ev);
+    blog('pending: イベント', { ev: ev.type, delta: ev.delta, effects: r.effects, extra: r.launch.extra });
+    await setLaunch(r.launch);
+    await runEffects(r.launch, r.effects);
+    return true;
+  }
+  if (launch.phase === 'showing') return forwardToUi(launch, ev);
+  return false;
+}
+
+/** 表示中の UI にイベントを渡す。UI がまだ初期データを受け取っていなければ launch に溜める */
+async function forwardToUi(launch, ev) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'ui:key', nonce: launch.nonce, ev });
+      if (res?.ok) {
+        blog('showing: UI に渡した', { ev: ev.type, delta: ev.delta, attempt });
+        return true;
+      }
+    } catch {
+      /* 受け手なし */
     }
-  } catch {
-    /* 受け手なし = 開いていない */
+    const cur = await getLaunch();
+    if (!cur || cur.nonce !== launch.nonce || cur.phase !== 'showing') return false;
+    if (!cur.consumed) {
+      const next = foldIntoLaunch(cur, ev);
+      await setLaunch(next);
+      blog('showing: UI の読み込み前なので溜めた', { ev: ev.type, extra: next.extra, released: next.released });
+      return true;
+    }
+    // 初期データは渡したが、UI がまだ描画中で受け付けていない → 少し待って再送
+    await sleep(80);
   }
+  return false;
+}
 
-  // 2. 開いている途中（UI のスクリプトがまだ動いていない）なら、読み込み後に反映する分として溜める
-  const { launch: prev } = await chrome.storage.session.get('launch');
-  if (prev && !prev.consumed && Date.now() - prev.at < LAUNCH_TTL_MS) {
-    await chrome.storage.session.set({ launch: { ...prev, extra: (prev.extra || 0) + delta } });
-    blog('open: 開いている途中なので extra に溜めた', { extra: (prev.extra || 0) + delta });
-    return;
-  }
-
-  // 3. 新しく開く
+async function startLaunch(reverse, invokedTab) {
+  clearTimeout(delayTimer);
   let tab = invokedTab?.id != null ? invokedTab : null;
   if (!tab) {
     const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
@@ -291,13 +337,19 @@ async function openSwitcher(reverse, invokedTab) {
     blog('open: 対象タブが見つからない');
     return;
   }
+  const settings = await loadSettings();
+  const injectable = isInjectableUrl(tab.url);
+  let launch = newLaunch({
+    nonce: crypto.randomUUID(),
+    reverse,
+    tabId: tab.id,
+    windowId: tab.windowId,
+    mode: injectable ? 'overlay' : 'window',
+    now: Date.now(),
+  });
+  await setLaunch(launch);
 
-  const nonce = crypto.randomUUID();
-  const overlayPossible = isInjectableUrl(tab.url);
-  const launch = { nonce, reverse, extra: 0, at: Date.now(), tabId: tab.id, windowId: tab.windowId, consumed: false };
-  await chrome.storage.session.set({ launch: { ...launch, mode: overlayPossible ? 'overlay' : 'window' } });
-
-  // 離れる直前の画面を撮る（切り替え後はもう撮れない）。オーバーレイを出す前に済ませ、
+  // 離れる直前の画面を撮る（切り替え後はもう撮れない）。UI を出す前に済ませ、
   // 間に合わなかった撮影結果は写り込みを避けるため捨てる
   const job = { cancelled: false };
   await Promise.race([
@@ -306,17 +358,110 @@ async function openSwitcher(reverse, invokedTab) {
   ]);
   job.cancelled = true;
 
-  if (overlayPossible) {
+  // ページ側で修飾キーの keyup / Shift を拾えるようにする（内部ページでは不可）
+  const kw = injectable ? await armKeywatch(tab.id, launch.nonce) : null;
+  const useDelay = Boolean(kw) && settings.confirmOnRelease && settings.showDelayMs > 0;
+  blog('open: 開始', {
+    url: tab.url,
+    mode: launch.mode,
+    keywatch: kw,
+    useDelay,
+    delayMs: settings.showDelayMs,
+    reverse,
+  });
+
+  if (useDelay) {
+    launch = { ...launch, delayMs: settings.showDelayMs };
+    await setLaunch(launch);
+    const nonce = launch.nonce;
+    delayTimer = setTimeout(() => enqueueSession('timer', () => onDelayTimer(nonce)), settings.showDelayMs);
+    return;
+  }
+  // 遅延なし（設定で 0・離して確定がオフ・内部ページ・見張りを差し込めない）→ すぐ出す
+  await dispatch(launch, { type: 'timer' });
+}
+
+async function onDelayTimer(nonce) {
+  const launch = await getLaunch();
+  if (!launch || launch.nonce !== nonce || launch.phase !== 'pending') return;
+  blog('timer: 遅延が過ぎても押されたまま → UI を出す', { delayMs: launch.delayMs });
+  await dispatch(launch, { type: 'timer' });
+}
+
+async function runEffects(launch, effects) {
+  for (const effect of effects) {
+    if (effect === 'show') await showUi(launch);
+    else if (effect === 'quickSwitch') await quickSwitch(launch);
+    else if (effect === 'disarm') disarm(launch);
+  }
+}
+
+function disarm(launch) {
+  clearTimeout(delayTimer);
+  chrome.tabs.sendMessage(launch.tabId, { type: 'kw:disarm', nonce: launch.nonce }).catch(() => {});
+}
+
+/** ページの全フレームの keywatch に「見張り開始」を伝える。常駐していなければ差し込む */
+async function armKeywatch(tabId, nonce) {
+  const arm = () =>
+    Promise.race([chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce }), sleep(300).then(() => null)]);
+  try {
+    const res = await arm();
+    if (res?.present) return res;
+  } catch {
+    /* 常駐していない（拡張を入れる前から開いていたタブなど） */
+  }
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content/keywatch.js'] });
+    blog('keywatch: 差し込んだ', { tabId });
+  } catch (e) {
+    blog('keywatch: 差し込みに失敗', { error: String(e?.message || e) });
+    return null;
+  }
+  try {
+    const res = await arm();
+    return res?.present ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+/** UI を出さずに、直前のタブ（並べた一覧の 2 番目）へ切り替える */
+async function quickSwitch(launch) {
+  const ordered = await orderedTabsFor(launch);
+  const index = quickSwitchIndex(ordered.length, launch.reverse, launch.extra);
+  const target = ordered[index];
+  blog('quickSwitch: UI を出さずに切り替え', { index, title: target?.title, sameTab: target?.id === launch.tabId });
+  if (target && target.id !== launch.tabId) await switchTo(target.id, target.windowId);
+}
+
+async function switchTo(tabId, windowId) {
+  await chrome.tabs.update(tabId, { active: true });
+  await chrome.windows.update(windowId, { focused: true });
+}
+
+/** UI を中央に出す。通常ページはオーバーレイ、だめなら元ウィンドウの中央に別ウィンドウ */
+async function showUi(launch) {
+  clearTimeout(delayTimer);
+  const tab = await chrome.tabs.get(launch.tabId).catch(() => null);
+  if (!tab || !tab.active) {
+    blog('show: 元のタブがもう表示されていないので出さない');
+    await setLaunch({ ...launch, phase: 'ended' });
+    disarm(launch);
+    return;
+  }
+  await setLaunch({ ...launch, shownAt: Date.now() });
+  if (launch.mode === 'overlay') {
     // 表示より先に「このタブは撮らない」印を付ける（自動撮影にオーバーレイが写り込まないように）
-    await chrome.storage.session.set({ overlay: { tabId: tab.id, at: Date.now(), nonce } });
-    const ok = await openOverlay(tab, nonce);
-    blog('open: overlay の結果', { ok, tabId: tab.id, url: tab.url });
+    await chrome.storage.session.set({ overlay: { tabId: tab.id, at: Date.now(), nonce: launch.nonce } });
+    const ok = await openOverlay(tab, launch.nonce);
+    blog('show: overlay の結果', { ok, tabId: tab.id });
     if (ok) return;
     await chrome.storage.session.remove('overlay');
+    await setLaunch({ ...(await getLaunch()), mode: 'window' });
   }
-  blog('open: 中央の別ウィンドウで開く', { overlayPossible, url: tab.url });
-  await chrome.storage.session.set({ launch: { ...launch, mode: 'window' } });
-  await openCenteredWindow(tab.windowId, nonce);
+  blog('show: 中央の別ウィンドウで開く', { url: tab.url });
+  await openCenteredWindow(tab.windowId, launch.nonce);
 }
 
 /** 通常ページ: content script でページ中央に iframe を重ねる */
@@ -362,39 +507,99 @@ async function openCenteredWindow(windowId, nonce) {
   });
 }
 
+/** UI に並べる順のタブ（quickSwitch と UI で同じ並びを使う） */
+async function orderedTabsFor(launch) {
+  const settings = await loadSettings();
+  await withState((l) => l); // 読み込みと突き合わせを済ませる
+  const query = settings.scope === 'currentWindow' ? { windowId: launch.windowId } : { windowType: 'normal' };
+  const tabs = (await chrome.tabs.query(query)).filter((t) => !isSwitcherUrl(t.url));
+  return mru.orderTabs(list, tabs, launch.tabId);
+}
+
+/** ページの keywatch から届くメッセージ → launch のイベント */
+const KEYWATCH_EVENTS = {
+  'kw:release': 'release',
+  'kw:modDown': 'modDown',
+  'kw:shiftDown': 'shiftDown',
+  'kw:shiftUp': 'shiftUp',
+  'kw:tab': 'tab',
+  'kw:enter': 'enter',
+  'kw:escape': 'escape',
+};
+
+function onKeywatchMessage(msg, sender) {
+  const ev = { type: KEYWATCH_EVENTS[msg.type], delta: msg.delta, repeat: msg.repeat };
+  enqueueSession('keywatch', async () => {
+    const launch = await getLaunch();
+    if (!launch || launch.nonce !== msg.nonce || sender.tab?.id !== launch.tabId || !isLive(launch, Date.now())) {
+      blog('kw: 対象外のイベント', { ev: ev.type, phase: launch?.phase });
+      return;
+    }
+    blog('kw: イベント', { ev: ev.type, delta: ev.delta, early: msg.early, phase: launch.phase, frameId: sender.frameId });
+    if (!(await dispatch(launch, ev))) {
+      blog('kw: UI が応答しないので終える');
+      await setLaunch({ ...launch, phase: 'ended' });
+      disarm(launch);
+    }
+  });
+}
+
+/** UI が閉じた（overlay の content script または UI 自身から） */
+function onSwitcherClosed(msg) {
+  enqueueSession('closed', async () => {
+    const launch = await getLaunch();
+    if (launch && launch.nonce === msg.nonce && launch.phase !== 'ended') {
+      blog('closed: UI が閉じた', { phase: launch.phase });
+      await setLaunch({ ...launch, phase: 'ended' });
+      disarm(launch);
+    }
+    const { overlay } = await chrome.storage.session.get('overlay');
+    if (overlay && overlay.nonce === msg.nonce) await chrome.storage.session.remove('overlay');
+  });
+}
+
 // ---------------------------------------------------------------------------
 // UI へのデータ提供
 // ---------------------------------------------------------------------------
 
-async function getSwitcherData(msg, sender) {
-  const { launch } = await chrome.storage.session.get('launch');
-  // 合言葉が一致しない = この拡張が開いた UI ではない（ページが iframe を勝手に埋め込んだ等）
-  if (!launch || !msg.nonce || msg.nonce !== launch.nonce) return { error: '無効な呼び出しです' };
-  if (launch.mode === 'overlay' && sender.tab?.id !== launch.tabId) return { error: '無効な呼び出しです' };
-  await chrome.storage.session.set({ launch: { ...launch, consumed: true } });
+function getSwitcherData(msg, sender) {
+  return enqueueSession('getSwitcherData', async () => {
+    const launch = await getLaunch();
+    // 合言葉が一致しない = この拡張が開いた UI ではない（ページが iframe を勝手に埋め込んだ等）
+    if (!launch || !msg.nonce || msg.nonce !== launch.nonce) return { error: '無効な呼び出しです' };
+    if (launch.mode === 'overlay' && sender.tab?.id !== launch.tabId) return { error: '無効な呼び出しです' };
+    await setLaunch({ ...launch, consumed: true });
 
-  const settings = await loadSettings();
-  await withState((l) => l); // 読み込みと突き合わせを済ませる
-  const sessionId = await getSessionId();
+    const settings = await loadSettings();
+    const ordered = await orderedTabsFor(launch);
+    const sessionId = await getSessionId();
+    blog('getSwitcherData', {
+      extra: launch.extra,
+      released: launch.released,
+      cancelled: launch.cancelled,
+      confirmOnLoad: launch.confirmOnLoad,
+      shiftAbsorb: launch.gesture?.shiftAbsorb,
+    });
 
-  const query = settings.scope === 'currentWindow' ? { windowId: launch.windowId } : { windowType: 'normal' };
-  const tabs = (await chrome.tabs.query(query)).filter((t) => !isSwitcherUrl(t.url));
-  const ordered = mru.orderTabs(list, tabs, launch.tabId);
-
-  return {
-    sessionId,
-    settings,
-    reverse: Boolean(launch.reverse),
-    extra: launch.extra || 0,
-    hostTabId: launch.mode === 'overlay' ? launch.tabId : null,
-    tabs: ordered.map((t) => ({
-      id: t.id,
-      windowId: t.windowId,
-      title: t.title || '',
-      url: mru.tabUrl(t),
-      discarded: Boolean(t.discarded),
-    })),
-  };
+    return {
+      sessionId,
+      settings,
+      reverse: Boolean(launch.reverse),
+      extra: launch.extra || 0,
+      gesture: launch.gesture,
+      released: launch.released,
+      cancelled: launch.cancelled,
+      confirmOnLoad: launch.confirmOnLoad,
+      hostTabId: launch.mode === 'overlay' ? launch.tabId : null,
+      tabs: ordered.map((t) => ({
+        id: t.id,
+        windowId: t.windowId,
+        title: t.title || '',
+        url: mru.tabUrl(t),
+        discarded: Boolean(t.discarded),
+      })),
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -460,8 +665,9 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 
 chrome.commands.onCommand.addListener((command, tab) => {
   blog('command', { command, tabId: tab?.id, url: tab?.url });
-  if (command === 'open-switcher') requestOpen(false, tab);
-  else if (command === 'open-switcher-reverse') requestOpen(true, tab);
+  // -ctrl は Karabiner で Ctrl+Tab → ⌃Q に付け替えたとき用（修飾キーが Ctrl のまま変わらない）
+  if (command === 'open-switcher' || command === 'open-switcher-ctrl') requestOpen(false, tab);
+  else if (command === 'open-switcher-reverse' || command === 'open-switcher-ctrl-reverse') requestOpen(true, tab);
 });
 
 // ツールバーのボタンを押したときも同じく中央に開く
@@ -486,19 +692,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.type === 'switchTo' && sender.id === chrome.runtime.id && isSwitcherUrl(sender.url)) {
     blog('switchTo', { tabId: msg.tabId, windowId: msg.windowId });
-    (async () => {
-      await chrome.tabs.update(msg.tabId, { active: true });
-      await chrome.windows.update(msg.windowId, { focused: true });
-    })().then(
+    switchTo(msg.tabId, msg.windowId).then(
       () => sendResponse({ ok: true }),
       (e) => sendResponse({ error: String(e?.message || e) }),
     );
     return true;
   }
+  if (KEYWATCH_EVENTS[msg?.type] && sender.id === chrome.runtime.id) {
+    onKeywatchMessage(msg, sender);
+    return false;
+  }
   if (msg?.type === 'switcherClosed') {
-    chrome.storage.session.get('overlay').then(({ overlay }) => {
-      if (overlay && overlay.nonce === msg.nonce) chrome.storage.session.remove('overlay');
-    });
+    onSwitcherClosed(msg);
   }
   return false;
 });

@@ -16,6 +16,7 @@ import { stripHash, displayHost } from '../lib/url.js';
 import { pickThumbnail } from '../lib/thumbs.js';
 import { getThumb, getThumbsByTabKey } from '../lib/thumb-store.js';
 import { dlog as debugLog } from '../lib/debug.js';
+import { initialGesture, applyCycle, applyShiftDown, applyShiftUp } from '../lib/gesture.js';
 
 /** 修飾キーを離してから確定するまでの猶予。Karabiner の付け替えで一瞬だけ修飾キーが
  *  離れたように見える場合に、すぐ次の keydown が来たら確定を取り消すため */
@@ -38,6 +39,7 @@ let pendingDelta = 0; // 一覧の読み込み前に届いた「次へ / 前へ�
 let hostTabId = null; // overlay のとき、この iframe を載せているタブ
 let settings = { confirmOnRelease: true };
 let lastCycle = null;
+let gesture = initialGesture(); // Shift で戻した直後の「前へ」を吸収するための状態
 let confirmTimer = null;
 let closing = false;
 const objectUrls = [];
@@ -107,9 +109,26 @@ function doCycle(delta, source) {
     dlog('cycle: 重複として無視', { delta, source });
     return;
   }
-  dlog('cycle', { delta, source, loaded, selected });
   lastCycle = { source, at: now };
+  const g = applyCycle(gesture, delta);
+  gesture = g.gesture;
+  dlog('cycle', { delta, applied: g.delta, source, loaded, selected });
   cancelPendingConfirm();
+  move(g.delta);
+}
+
+/** Shift を単独で押した → 1 つ戻る（修飾キーを押したままの操作。UI が出ている間だけ） */
+function shiftBack(repeat, source) {
+  const g = applyShiftDown(gesture, { repeat });
+  gesture = g.gesture;
+  dlog('shift: 1 つ戻る', { applied: g.delta, source, selected });
+  if (g.delta === 0) return;
+  cancelPendingConfirm();
+  move(g.delta);
+}
+
+function move(delta) {
+  if (delta === 0) return;
   if (!loaded) {
     pendingDelta += delta;
     return;
@@ -134,6 +153,8 @@ function closeUi(reason = 'unknown') {
   if (closing) return;
   dlog('closeUi', { reason });
   closing = true;
+  // service worker に「この回は終わった」と伝える（ページ側の見張りも止める）
+  chrome.runtime.sendMessage({ type: 'switcherClosed', nonce }).catch(() => {});
   if (mode === 'overlay') {
     if (hostTabId != null) {
       chrome.tabs.sendMessage(hostTabId, { type: 'overlay:close', nonce }, { frameId: 0 }).catch(() => {});
@@ -191,6 +212,7 @@ async function load() {
   settings = data.settings;
   items = data.tabs;
   hostTabId = data.hostTabId;
+  gesture = data.gesture ?? initialGesture();
   render();
   loaded = true;
   const start = initialIndex(items.length, data.reverse);
@@ -203,6 +225,10 @@ async function load() {
     chrome.tabs.sendMessage(hostTabId, { type: 'overlay:ready', nonce }, { frameId: 0 }).catch(() => {});
   }
   loadThumbnails(data.sessionId);
+  // 読み込み前にページ側で起きたこと（service worker が溜めておいたもの）を反映する
+  if (data.cancelled) return closeUi('cancelled-before-load');
+  if (data.confirmOnLoad) return confirm();
+  if (data.released) scheduleReleaseConfirm();
 }
 
 // --- キー操作 -------------------------------------------------------------
@@ -212,6 +238,10 @@ document.addEventListener(
   (e) => {
     dlog('keydown', keyInfo(e));
     if (e.isComposing) return;
+    if (e.key === 'Shift') {
+      shiftBack(e.repeat, 'key');
+      return;
+    }
     if (isModifierKey(e.key)) {
       // 修飾キーが押し直された → 直前の「離した」は Karabiner 由来の一瞬の離しとみなす
       cancelPendingConfirm();
@@ -252,26 +282,46 @@ document.addEventListener(
   'keyup',
   (e) => {
     dlog('keyup', keyInfo(e));
-    if (isReleaseToConfirm(e)) scheduleReleaseConfirm();
+    if (e.key === 'Shift') gesture = applyShiftUp().gesture;
+    else if (isReleaseToConfirm(e)) scheduleReleaseConfirm();
   },
   true,
 );
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // ショートカットが chrome.commands 側で処理された場合の「次へ / 前へ」
-  if (msg?.type === 'cycle') {
-    if (closing) return false;
-    doCycle(msg.delta, 'command');
-    sendResponse({ ok: true });
-    return false;
+// service worker から届く、UI の外で起きたキー操作（ショートカット・ページ側で拾ったキー）
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type !== 'ui:key' || msg.nonce !== nonce) return false;
+  // 初期データを受け取る前は受け付けない（service worker が溜めて初期データと一緒に渡す）
+  if (closing || !loaded) return false;
+  const ev = msg.ev || {};
+  dlog('ui:key 受信', { ev: ev.type, delta: ev.delta });
+  switch (ev.type) {
+    case 'command':
+      doCycle(ev.delta, 'command');
+      break;
+    case 'tab':
+      doCycle(ev.delta, 'page');
+      break;
+    case 'shiftDown':
+      shiftBack(ev.repeat, 'page');
+      break;
+    case 'shiftUp':
+      gesture = applyShiftUp().gesture;
+      break;
+    case 'modDown':
+      cancelPendingConfirm();
+      break;
+    case 'release':
+      scheduleReleaseConfirm();
+      break;
+    case 'enter':
+      confirm();
+      break;
+    case 'escape':
+      closeUi('escape-from-page');
+      break;
   }
-  // overlay の読み込み前にページ側で拾ったキー操作
-  if (msg?.type === 'overlay:key' && msg.nonce === nonce && mode === 'overlay' && sender.tab?.id === hostTabId) {
-    dlog('ページから受信', { action: msg.action });
-    if (msg.action === 'cycle') doCycle(msg.delta, 'page');
-    else if (msg.action === 'release') scheduleReleaseConfirm();
-    else if (msg.action === 'confirm') confirm();
-  }
+  sendResponse({ ok: true });
   return false;
 });
 
@@ -289,6 +339,9 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') closeUi('visibility-hidden');
 });
 
-window.addEventListener('pagehide', () => objectUrls.forEach((u) => URL.revokeObjectURL(u)));
+window.addEventListener('pagehide', () => {
+  objectUrls.forEach((u) => URL.revokeObjectURL(u));
+  chrome.runtime.sendMessage({ type: 'switcherClosed', nonce }).catch(() => {});
+});
 
 load();
