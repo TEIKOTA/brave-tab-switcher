@@ -35,6 +35,38 @@
   let iframe = null;
   let nonce = null;
   let prevFocus = null;
+  /** 見せたか（先読みで見えない状態で差し込んだ一覧は、reveal で見せる） */
+  let revealed = false;
+
+  // ページ側の CSS に負けないよう、インラインの !important で固める。見えない間は描画もクリックもさせない
+  function hostStyle(visible) {
+    return [
+      'all: initial !important',
+      'position: fixed !important',
+      'inset: 0 !important',
+      'width: 100vw !important',
+      'height: 100vh !important',
+      'margin: 0 !important',
+      'padding: 0 !important',
+      'border: 0 !important',
+      'background: transparent !important',
+      `z-index: ${Z_MAX} !important`,
+      'display: block !important',
+      `visibility: ${visible ? 'visible' : 'hidden'} !important`,
+      `pointer-events: ${visible ? 'auto' : 'none'} !important`,
+    ].join(';');
+  }
+
+  /** 先読みした一覧を見せる */
+  function reveal(n) {
+    if (!host || n !== nonce) return false;
+    if (!revealed) {
+      revealed = true;
+      host.setAttribute('style', hostStyle(true));
+      dlog('reveal');
+    }
+    return true;
+  }
 
   function iframeHasFocus() {
     // iframe は closed shadow root の中なので、フォーカス中は activeElement が host になる
@@ -56,33 +88,23 @@
     }
   }
 
-  function open(url, n) {
-    dlog('open', { already: Boolean(host), url: location.href });
+  function open(url, n, { hidden = false } = {}) {
+    dlog('open', { already: Boolean(host), hidden, url: location.href });
+    // 前の回の一覧が残っていたら（先読みのまま片付け損ねたなど）、作り直す
+    if (host && n !== nonce) close('replaced-by-next');
     if (host) {
-      iframe.focus();
+      if (!hidden) {
+        reveal(nonce);
+        iframe.focus();
+      }
       return true;
     }
     nonce = n;
+    revealed = !hidden;
     prevFocus = document.activeElement;
 
     host = document.createElement('tab-switcher-overlay');
-    // ページ側の CSS に負けないよう、インラインの !important で固める
-    host.setAttribute(
-      'style',
-      [
-        'all: initial !important',
-        'position: fixed !important',
-        'inset: 0 !important',
-        'width: 100vw !important',
-        'height: 100vh !important',
-        'margin: 0 !important',
-        'padding: 0 !important',
-        'border: 0 !important',
-        'background: transparent !important',
-        `z-index: ${Z_MAX} !important`,
-        'display: block !important',
-      ].join(';'),
-    );
+    host.setAttribute('style', hostStyle(!hidden));
     const root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `
       <style>
@@ -128,7 +150,8 @@
     host = null;
     iframe = null;
     chrome.runtime.sendMessage({ type: 'switcherClosed', nonce }).catch(() => {});
-    if (document.visibilityState === 'visible' && prevFocus && typeof prevFocus.focus === 'function') {
+    // 見せていない（先読みのまま片付けた）ならフォーカスは動いていないので戻さない
+    if (revealed && document.visibilityState === 'visible' && prevFocus && typeof prevFocus.focus === 'function') {
       try {
         prevFocus.focus({ preventScroll: true });
       } catch {
@@ -136,6 +159,7 @@
       }
     }
     prevFocus = null;
+    revealed = false;
   }
 
   chrome.runtime.onMessage.addListener(onMessage);
@@ -146,5 +170,5 @@
       return false;
     }
   };
-  globalThis.__tabSwitcherOverlay = { open, close, alive };
+  globalThis.__tabSwitcherOverlay = { open, close, reveal, alive };
 })();

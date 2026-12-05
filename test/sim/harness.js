@@ -303,7 +303,7 @@ class Sim {
               } catch (e) {
                 reject(e);
               }
-            }, sim.o.msgLatency * 2);
+            }, sim.o.msgLatency * 2, true);
           }),
       },
       alarms: {
@@ -409,7 +409,7 @@ class Sim {
       this.toPage(() => {
         if (prev.focus === 'page') this.fireWin(ff, 'blur', {});
         for (const fr of prev.frames) for (const f of fr.doc.visibilitychange ?? []) f({});
-      });
+      }, 0, true);
       if (this.ui?.mode === 'overlay' && this.ui.tabId === prev.id) this.closeUi('host-hidden');
     }
     next.active = true;
@@ -452,7 +452,11 @@ class Sim {
     return new Promise((resolve, reject) => {
       this.toPage(() => {
         const tab = this.tabs.get(tabId);
-        if (msg.type?.startsWith('overlay:')) return resolve(undefined); // overlay.js は写していない
+        if (msg.type?.startsWith('overlay:')) {
+          // overlay.js のメッセージ: close だけ写す（ready はフォーカスの移動で、uiActivate が写している）
+          if (msg.type === 'overlay:close' && this.ui?.nonce === msg.nonce) this.closeUi('overlay:close');
+          return resolve(undefined);
+        }
         const frames = (tab?.frames ?? []).filter(
           (f) => f.listeners.length && (opts.frameId == null || f.frameId === opts.frameId),
         );
@@ -478,7 +482,7 @@ class Sim {
           done = true;
           this.after(this.o.msgLatency, () => reject(new Error('The message port closed before a response was received.')));
         }
-      }, this.o.msgLatency);
+      }, this.o.msgLatency, true);
     });
   }
 
@@ -494,10 +498,11 @@ class Sim {
     if (files) return [{ result: undefined }];
     // overlay.js の open / close を UI スタブにつなぐ
     globalThis.__tabSwitcherOverlay = {
-      open: (_url, nonce) => {
-        this.openUi('overlay', tab.id, nonce);
+      open: (_url, nonce, opts) => {
+        this.openUi('overlay', tab.id, nonce, { hidden: Boolean(opts?.hidden) });
         return true;
       },
+      reveal: (nonce) => this.revealUi(nonce),
       close: () => this.closeUi('host-close'),
     };
     try {
@@ -509,12 +514,29 @@ class Sim {
 
   // --- 一覧 UI（popup.js の振る舞いだけを写したスタブ） -------------------------------
 
-  openUi(mode, tabId, nonce) {
-    if (this.ui) return;
-    this.log('UI 表示', { mode, tab: tabId });
-    this.uiShows.push({ t: this.now(), mode, tabId });
-    const ui = { mode, tabId, nonce, loaded: false, focused: false, items: [], selected: 0, confirmTimer: null };
+  /**
+   * 一覧を開く。hidden = 先読み（見えない状態で読み込むだけ。reveal で見せる）。
+   * uiShows には「見えた」時刻を記録する（見えないまま片付けた分は数えない）
+   */
+  openUi(mode, tabId, nonce, { hidden = false } = {}) {
+    if (this.ui) {
+      if (this.ui.nonce === nonce && !hidden) this.revealUi(nonce);
+      return;
+    }
+    const ui = {
+      mode,
+      tabId,
+      nonce,
+      hidden,
+      loaded: false,
+      focused: false,
+      items: [],
+      selected: 0,
+      confirmTimer: null,
+      pendingReveal: null,
+    };
     this.ui = ui;
+    this.log(hidden ? 'UI 先読み' : 'UI 差し込み', { mode, tab: tabId });
     this.after(this.o.uiLoadMs, async () => {
       if (this.ui !== ui) return;
       const sender = { id: EXT_ID, url: `${SWITCHER_PAGE}?mode=${mode}#${nonce}` };
@@ -523,21 +545,54 @@ class Sim {
       if (this.ui !== ui || !data || data.error) return;
       ui.items = data.tabs;
       ui.settings = data.settings;
-      ui.selected = cycle(initialIndex(ui.items.length, data.reverse), ui.items.length, data.extra || 0);
       ui.loaded = true;
-      // 読み込み後は UI にフォーカスが移る（overlay:ready → iframe.focus）。ページの window には blur が届く
-      if (mode === 'overlay') {
-        const tab = this.tabs.get(tabId);
-        const ff = tab.frames.find((f) => f.focused) ?? tab.frames[0];
-        if (tab.focus === 'page') this.toPage(() => this.fireWin(ff, 'blur', {}));
+      this.markShown(ui);
+      if (data.phase === 'pending' && !ui.pendingReveal) {
+        ui.selected = cycle(initialIndex(ui.items.length, data.reverse), ui.items.length, data.extra || 0);
+        this.log('UI 先読み完了（見えないまま待つ）');
+        return;
       }
-      ui.focused = true;
-      this.log('UI 読み込み完了', { selected: ui.items[ui.selected]?.id, released: data.released });
-      if (data.cancelled) return this.closeUi('cancelled-before-load');
-      if (data.confirmOnLoad) return this.uiConfirm();
-      if (data.released) this.uiScheduleConfirm();
+      this.uiActivate(ui.pendingReveal ?? data);
     });
   }
+
+  /** overlay.js の reveal（ページ上で見えるようにする） */
+  revealUi(nonce) {
+    const ui = this.ui;
+    if (!ui || ui.nonce !== nonce) return false;
+    if (ui.hidden) {
+      ui.hidden = false;
+      this.markShown(ui);
+    }
+    return true;
+  }
+
+  /** 見えていて中身も読み込み済みになった最初の時刻を「一覧が見えた」として記録する */
+  markShown(ui) {
+    if (ui.shown || ui.hidden || !ui.loaded) return;
+    ui.shown = true;
+    this.log('UI 表示', { mode: ui.mode, tab: ui.tabId });
+    this.uiShows.push({ t: this.now(), mode: ui.mode, tabId: ui.tabId });
+  }
+
+  /** popup.js の activate: 見えた一覧を操作できる状態にする（state は初期データか ui:reveal の中身） */
+  uiActivate(state) {
+    const ui = this.ui;
+    ui.pendingReveal = null;
+    ui.selected = cycle(initialIndex(ui.items.length, state.reverse), ui.items.length, state.extra || 0);
+    // UI にフォーカスが移る（overlay:ready → iframe.focus）。ページの window には blur が届く
+    if (ui.mode === 'overlay') {
+      const tab = this.tabs.get(ui.tabId);
+      const ff = tab.frames.find((f) => f.focused) ?? tab.frames[0];
+      if (tab.focus === 'page') this.toPage(() => this.fireWin(ff, 'blur', {}), 0, true);
+    }
+    ui.focused = true;
+    this.log('UI 読み込み完了', { selected: ui.items[ui.selected]?.id, released: state.released });
+    if (state.cancelled) return this.closeUi('cancelled-before-load');
+    if (state.confirmOnLoad) return this.uiConfirm();
+    if (state.released) this.uiScheduleConfirm();
+  }
+
 
   uiScheduleConfirm() {
     const ui = this.ui;
@@ -576,6 +631,13 @@ class Sim {
   /** SW から UI へのメッセージ（ui:key）。受け取れなければ undefined */
   uiReceive(msg) {
     const ui = this.ui;
+    if (msg?.type === 'ui:reveal') {
+      if (!ui || msg.nonce !== ui.nonce) return undefined;
+      if (ui.loaded) this.uiActivate(msg.state || {});
+      else ui.pendingReveal = msg.state || {};
+      return { ok: true };
+    }
+    if (ui && !ui.focused && ui.loaded) return undefined; // 見えないまま待っている間は受け付けない
     if (!ui || msg?.type !== 'ui:key' || msg.nonce !== ui.nonce || !ui.loaded) return undefined;
     const ev = msg.ev;
     if (ev.type === 'command' || ev.type === 'tab') this.uiMove(ev.delta);
@@ -640,8 +702,10 @@ class Sim {
   }
 
   /** ページ（レンダラ）宛ての配達。どれも同じ遅れなので、届いた順に処理される */
-  toPage(fn, extra = 0) {
-    this.after(this.o.keyLatency + extra, fn);
+  toPage(fn, extra = 0, nonInput = false) {
+    // fifo: false = 順番が入れ替わるモード。キー以外（メッセージ・blur）がキーを追い越して処理される
+    const lag = this.o.fifo === false && nonInput ? 0 : this.o.keyLatency;
+    this.after(lag + extra, fn);
   }
 
   deliver(type, e) {

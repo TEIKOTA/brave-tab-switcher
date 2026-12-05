@@ -4,8 +4,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   /** 修飾キー（Ctrl / Alt / Cmd）を全部離したら選択中のタブに切り替える */
   confirmOnRelease: true,
   /** ショートカットを押してから UI を出すまでの遅延（ms）。それより前に修飾キーを離したら
-   *  UI を出さずに直前のタブへ切り替える。0 で遅延なし。根拠は README の「表示の遅延」 */
-  showDelayMs: 800,
+   *  UI を出さずに直前のタブへ切り替える。0 で遅延なし。既定は AltTab の既定値（100ms）に合わせた。根拠は README の「表示の遅延」 */
+  showDelayMs: 100,
   /** 'all' = 全ウィンドウのタブ / 'currentWindow' = いまのウィンドウだけ */
   scope: 'all',
   /** サムネイル保存件数の上限 */

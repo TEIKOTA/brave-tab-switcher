@@ -32,8 +32,6 @@ const CAPTURE_DELAY_ON_ACTIVATE_MS = 350;
 const CAPTURE_DELAY_ON_COMPLETE_MS = 500;
 /** タイトルや URL の変化が落ち着くまで待つ時間（連続した変化をまとめる） */
 const CAPTURE_DELAY_ON_CHANGE_MS = 1500;
-/** UI を開く直前の撮影に待つ上限。これを過ぎた撮影結果はオーバーレイが写り込みうるので捨てる */
-const PRE_OPEN_CAPTURE_TIMEOUT_MS = 150;
 /** 遅延が過ぎて一覧を出す直前に、ページの見張りへ問い合わせて待つ上限 */
 const QUERY_KEYWATCH_TIMEOUT_MS = 120;
 /** content script の差し込みに待つ上限。過ぎたら中央の別ウィンドウで開く */
@@ -539,21 +537,20 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
     return;
   }
 
-  // 離れる直前の画面を撮る（切り替え後はもう撮れない）。UI を出す前に済ませ、
-  // 間に合わなかった撮影結果は写り込みを避けるため捨てる
+  // 離れる直前の画面を撮る（切り替え後はもう撮れない）。一覧を出すのは待たせず、出す時点で
+  // 終わっていなければ結果を捨てる（一覧が写り込まないように。showUi で cancelled にする）
   const job = { cancelled: false };
-  await Promise.race([
-    enqueueCapture(tab.windowId, tab.id, { reason: 'command', noWait: true, job }),
-    sleep(PRE_OPEN_CAPTURE_TIMEOUT_MS),
-  ]);
-  job.cancelled = true;
+  captureJobs.set(launch.nonce, job);
+  enqueueCapture(tab.windowId, tab.id, { reason: 'command', noWait: true, job });
 
   if (decision === 'delay') {
-    // 撮影を待った分も遅延に含める（ショートカットからの経過で数える）
-    const remaining = Math.max(0, settings.showDelayMs - (Date.now() - commandAt));
-    launch = { ...launch, delayMs: settings.showDelayMs };
+    // 遅延の間に一覧を見えない状態で読み込んでおく（先読み）。時間が来たら見せるだけにして、
+    // 押してから表示までの待ちを遅延の分だけにする。素早く離したら見えないまま片付ける
+    launch = { ...launch, delayMs: settings.showDelayMs, prewarm: launch.mode === 'overlay' };
     await setLaunch(launch);
     const nonce = launch.nonce;
+    if (launch.prewarm) prewarmOverlay(tab, nonce);
+    const remaining = Math.max(0, settings.showDelayMs - (Date.now() - commandAt));
     delayTimer = setTimeout(() => enqueueSession('timer', () => onDelayTimer(nonce)), remaining);
     return;
   }
@@ -605,7 +602,62 @@ async function runEffects(launch, effects) {
 
 function disarm(launch) {
   clearTimeout(delayTimer);
+  captureJobs.delete(launch.nonce);
   chrome.tabs.sendMessage(launch.tabId, { type: 'kw:disarm', nonce: launch.nonce }).catch(() => {});
+  // 先読みしたが見せないまま終わった → 見えない一覧を片付ける
+  if (launch.prewarm && !launch.shownAt) {
+    prewarms.delete(launch.nonce);
+    closeOverlayIn(launch.tabId, launch.nonce);
+  }
+}
+
+// --- 先読み ------------------------------------------------------------------
+
+/** 撮影の取り消し用（nonce → job）。一覧を見せる直前に cancelled にする */
+const captureJobs = new Map();
+/** 先読み中・済みの一覧（nonce → 差し込みの結果の Promise<boolean>） */
+const prewarms = new Map();
+
+function closeOverlayIn(tabId, nonce) {
+  chrome.tabs.sendMessage(tabId, { type: 'overlay:close', nonce }, { frameId: 0 }).catch(() => {});
+}
+
+/** 見えない状態で一覧を差し込み、読み込ませておく。差し込み終わる前にこの回が終わっていたら片付ける */
+function prewarmOverlay(tab, nonce) {
+  const p = openOverlay(tab, nonce, { hidden: true }).then(async (ok) => {
+    const cur = await getLaunch();
+    const live = cur && cur.nonce === nonce && cur.phase !== 'ended';
+    blog('prewarm: 見えない一覧を差し込んだ', { ok, live });
+    if (ok && !live) closeOverlayIn(tab.id, nonce);
+    return ok;
+  });
+  prewarms.set(nonce, p);
+}
+
+/** 先読みした一覧を見せる。見せられなければ false（呼び出し側が普通に開き直す） */
+async function revealOverlay(tabId, launch) {
+  try {
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (n) => globalThis.__tabSwitcherOverlay?.reveal?.(n) ?? false,
+      args: [launch.nonce],
+    });
+    if (res?.result !== true) return false;
+  } catch {
+    return false;
+  }
+  // UI に「見えた」と、遅延中に起きたこと（選択の移動など）を伝える。UI がまだ読み込み中なら、
+  // UI は読み込み後に getSwitcherData の phase（showing）を見て自分で見せる
+  const state = {
+    extra: launch.extra || 0,
+    gesture: launch.gesture,
+    reverse: Boolean(launch.reverse),
+    released: launch.released,
+    cancelled: launch.cancelled,
+    confirmOnLoad: launch.confirmOnLoad,
+  };
+  chrome.runtime.sendMessage({ type: 'ui:reveal', nonce: launch.nonce, state }).catch(() => {});
+  return true;
 }
 
 /** ページの全フレームの keywatch に「見張り開始」を伝える。常駐していなければ差し込む */
@@ -657,12 +709,25 @@ async function showUi(launch) {
     disarm(launch);
     return;
   }
-  await setLaunch({ ...launch, shownAt: Date.now() });
+  launch = { ...launch, shownAt: Date.now() };
+  await setLaunch(launch);
+  // 見せる前に、終わっていない撮影の結果を捨てる印を付ける（一覧が写り込んだ画像を保存しない）
+  const job = captureJobs.get(launch.nonce);
+  if (job) job.cancelled = true;
+  captureJobs.delete(launch.nonce);
   if (launch.mode === 'overlay') {
     // 表示より先に「このタブは撮らない」印を付ける（自動撮影にオーバーレイが写り込まないように）
     await chrome.storage.session.set({ overlay: { tabId: tab.id, at: Date.now(), nonce: launch.nonce } });
-    const ok = await openOverlay(tab, launch.nonce);
-    blog('show: overlay の結果', { ok, tabId: tab.id });
+    const pre = prewarms.get(launch.nonce);
+    prewarms.delete(launch.nonce);
+    let ok = false;
+    let how = 'open';
+    if (pre && (await pre)) {
+      ok = await revealOverlay(tab.id, launch);
+      how = ok ? 'reveal' : 'reveal-failed';
+    }
+    if (!ok) ok = await openOverlay(tab, launch.nonce);
+    blog('show: overlay の結果', { ok, how, tabId: tab.id, sinceCommandMs: Date.now() - (launch.commandAt ?? Date.now()) });
     if (ok) return;
     await chrome.storage.session.remove('overlay');
     await setLaunch({ ...(await getLaunch()), mode: 'window' });
@@ -672,14 +737,14 @@ async function showUi(launch) {
 }
 
 /** 通常ページ: content script でページ中央に iframe を重ねる */
-async function openOverlay(tab, nonce) {
+async function openOverlay(tab, nonce, { hidden = false } = {}) {
   const url = `${SWITCHER_PAGE}?mode=overlay#${nonce}`;
   const run = (async () => {
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content/overlay.js'] });
     const [res] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: (u, n) => globalThis.__tabSwitcherOverlay?.open(u, n) ?? false,
-      args: [url, nonce],
+      func: (u, n, h) => globalThis.__tabSwitcherOverlay?.open(u, n, { hidden: h }) ?? false,
+      args: [url, nonce, hidden],
     });
     return res?.result === true;
   })().catch((e) => {
@@ -809,6 +874,8 @@ function getSwitcherData(msg, sender) {
       cancelled: launch.cancelled,
       confirmOnLoad: launch.confirmOnLoad,
       hostTabId: launch.mode === 'overlay' ? launch.tabId : null,
+      // pending = 先読み（まだ見せない）。UI は ui:reveal が来るまで見えないまま待つ
+      phase: launch.phase,
       tabs: ordered.map((t) => ({
         id: t.id,
         windowId: t.windowId,

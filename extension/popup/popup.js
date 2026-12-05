@@ -42,6 +42,10 @@ let lastCycle = null;
 let gesture = initialGesture(); // Shift で戻した直後の「前へ」を吸収するための状態
 let confirmTimer = null;
 let closing = false;
+/** 先読みで見えないまま待っている */
+let hidden = false;
+/** 読み込み前に届いた ui:reveal の中身 */
+let pendingReveal = null;
 const objectUrls = [];
 const dlog = (event, data) => debugLog(mode === 'overlay' ? 'ui-ov' : 'ui-win', event, data);
 const keyInfo = (e) => ({ key: e.key, code: e.code, alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey });
@@ -215,20 +219,35 @@ async function load() {
   gesture = data.gesture ?? initialGesture();
   render();
   loaded = true;
-  const start = initialIndex(items.length, data.reverse);
-  dlog('load 完了', { items: items.length, start, extra: data.extra, pendingDelta, confirmOnRelease: settings.confirmOnRelease, hasFocus: document.hasFocus() });
-  select(cycle(start, items.length, (data.extra || 0) + pendingDelta));
+  loadThumbnails(data.sessionId);
+  dlog('load 完了', { items: items.length, phase: data.phase, extra: data.extra, pendingDelta, confirmOnRelease: settings.confirmOnRelease, hasFocus: document.hasFocus() });
+  if (data.phase === 'pending' && !pendingReveal) {
+    // 先読み: まだ見えていない。service worker から ui:reveal が来たら見せる
+    hidden = true;
+    select(cycle(initialIndex(items.length, data.reverse), items.length, data.extra || 0));
+    return;
+  }
+  activate(pendingReveal ?? data);
+}
+
+/**
+ * 見えた一覧を操作できる状態にする。state は初期データか ui:reveal の中身で、
+ * 読み込み前・見せる前にページ側で起きたこと（service worker が溜めておいたもの）を含む
+ */
+function activate(state) {
+  hidden = false;
+  pendingReveal = null;
+  if (state.gesture) gesture = state.gesture;
+  select(cycle(initialIndex(items.length, state.reverse), items.length, (state.extra || 0) + pendingDelta));
   pendingDelta = 0;
   grid.focus();
   if (mode === 'overlay' && hostTabId != null) {
     // ページ側に「準備できた」と伝える → iframe にフォーカスが移り、溜まっていたキー操作が届く
     chrome.tabs.sendMessage(hostTabId, { type: 'overlay:ready', nonce }, { frameId: 0 }).catch(() => {});
   }
-  loadThumbnails(data.sessionId);
-  // 読み込み前にページ側で起きたこと（service worker が溜めておいたもの）を反映する
-  if (data.cancelled) return closeUi('cancelled-before-load');
-  if (data.confirmOnLoad) return confirm();
-  if (data.released) scheduleReleaseConfirm();
+  if (state.cancelled) return closeUi('cancelled-before-load');
+  if (state.confirmOnLoad) return confirm();
+  if (state.released) scheduleReleaseConfirm();
 }
 
 // --- キー操作 -------------------------------------------------------------
@@ -290,7 +309,15 @@ document.addEventListener(
 
 // service worker から届く、UI の外で起きたキー操作（ショートカット・ページ側で拾ったキー）
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === 'ui:reveal' && msg.nonce === nonce && !closing) {
+    dlog('ui:reveal 受信', { loaded, extra: msg.state?.extra });
+    if (loaded) activate(msg.state || {});
+    else pendingReveal = msg.state || {};
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg?.type !== 'ui:key' || msg.nonce !== nonce) return false;
+  if (hidden) return false;
   // 初期データを受け取る前は受け付けない（service worker が溜めて初期データと一緒に渡す）
   if (closing || !loaded) return false;
   const ev = msg.ev || {};

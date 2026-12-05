@@ -11,8 +11,9 @@ const C = 'https://c.example/';
 const NEWTAB = 'brave://newtab/';
 const PAGES = [{ url: A }, { url: B }, { url: C }];
 
+// この試験の多くは遅延 800ms（以前の既定値）で、判断の筋道そのものを見る。既定の 100ms は下の「既定の遅延 100ms」で見る
 async function withSim(opts, fn) {
-  const sim = await createSim({ tabs: PAGES, ...opts });
+  const sim = await createSim({ tabs: PAGES, settings: { showDelayMs: 800 }, ...opts });
   try {
     await fn(sim);
   } catch (e) {
@@ -421,6 +422,161 @@ test('乱数で作った操作 200 通り: 素早く押せば一覧なし・押�
     } catch (e) {
       failures.push(`seed=${seed} ${JSON.stringify({ timing, asleep, actions })}\n  ${e.message.split('\n')[0]}`);
       if (failures.length === 1) failures.push(e.message.split('\n').slice(0, 120).join('\n'));
+    }
+  }
+  assert.equal(failures.length, 0, failures.join('\n'));
+});
+
+test('押したままの途中で修飾キーが一瞬（40ms 未満）離れたように見えても（Karabiner の付け替え）、押したまま扱い', async () => {
+  for (const [mod, blip] of [
+    ['Alt', 8],
+    ['Control', 20],
+  ]) {
+    await withSim({ mod, blip }, async (sim) => {
+      await sim.keys(`+${mod}`, 15, '+q', 30, '-q', 200, `-${mod}`, blip, `+${mod}`, 1000);
+      assert.equal(sim.uiShows.length, 1, '一瞬の離しで切り替わってしまった');
+      sim.up(mod);
+      await sim.run(600);
+      assert.equal(sim.ui, null);
+      assert.equal(sim.activeTabId(), 2);
+    });
+  }
+});
+
+// --- 既定の遅延 100ms（AltTab の既定値と同じ）と先読み ----------------------------------------
+
+/** 既定の設定（遅延 100ms）で動かす */
+async function withDefault(opts, fn) {
+  const sim = await createSim({ tabs: PAGES, ...opts });
+  try {
+    await fn(sim);
+  } catch (e) {
+    e.message += `\n条件: ${JSON.stringify(opts)}\n${sim.explain()}`;
+    throw e;
+  } finally {
+    sim.dispose();
+  }
+}
+
+for (const timing of TIMINGS) {
+  test(`既定の遅延 100ms: 押したままなら、ショートカットから 0.1 秒ほどで一覧が見える（${timing.name}）`, async () => {
+    await withDefault({ ...timing }, async (sim) => {
+      const qAt = 15;
+      await sim.tap({ hold: 600, qAt });
+      await sim.run(800);
+      assert.equal(sim.uiShows.length, 1);
+      // ショートカットが SW に届いてから見えるまで。先読みしてあるので、遅延 100ms ＋ 確かめ直しと見せる往復だけ
+      const sinceCommand = sim.uiShows[0].t - (qAt + timing.cmdLatency);
+      const budget = 100 + 4 * (timing.keyLatency + (timing.msgLatency ?? 1)) + 20;
+      assert.ok(sinceCommand >= 100 && sinceCommand <= budget, `ショートカットから ${sinceCommand}ms（上限 ${budget}ms）`);
+      assert.equal(sim.ui, null, '離したのに一覧が残っている');
+      assert.equal(sim.activeTabId(), 2);
+    });
+  });
+}
+
+test('既定の遅延 100ms: 素早く押せば一覧は出ず、先読みした一覧も残らない', async () => {
+  for (const timing of TIMINGS) {
+    for (const hold of [12, 30, 60, 90]) {
+      await withDefault({ ...timing, hold }, async (sim) => {
+        await sim.tap({ hold, qAt: Math.min(10, Math.floor(hold / 3)), qHold: Math.min(20, Math.floor(hold / 3)) });
+        await sim.run(1000);
+        assert.deepEqual(sim.uiShows, [], `${hold}ms 押しただけで一覧が見えた`);
+        assert.equal(sim.ui, null, '先読みした一覧が片付いていない');
+        assert.equal(sim.activeTabId(), 2);
+      });
+    }
+  }
+});
+
+test('既定の遅延 100ms: 連打 10 回で一覧は出ず、先読みも残らない', async () => {
+  for (const [period, hold] of [
+    [110, 50],
+    [160, 70],
+  ]) {
+    for (const asleep of [false, true]) {
+      await withDefault({ period, hold, asleep }, async (sim) => {
+        if (asleep) sim.sleepSw();
+        for (let i = 0; i < 10; i++) {
+          await sim.tap({ hold, qAt: 8, qHold: 20 });
+          await sim.run(period - hold);
+        }
+        await sim.run(1000);
+        assert.deepEqual(sim.uiShows, []);
+        assert.equal(sim.ui, null);
+        assert.equal(sim.activeTabId(), 1);
+      });
+    }
+  }
+});
+
+test('既定の遅延 100ms: 一覧が見えてから Q でもう 1 つ進め、離すと確定（Shift で戻るのは単体テストで見る）', async () => {
+  await withDefault({}, async (sim) => {
+    await sim.keys('+Alt', 15, '+q', 20, '-q', 250);
+    assert.equal(sim.uiShows.length, 1);
+    await sim.keys('+q', 20, '-q', 80);
+    sim.up('Alt');
+    await sim.run(600);
+    assert.equal(sim.ui, null);
+    assert.equal(sim.activeTabId(), 3);
+  });
+});
+
+// --- 配達の順番が入れ替わるとき（メッセージや blur が、遅れているキー操作を追い越す） ------------------------
+
+test('順番が入れ替わっても: 連打で一覧が出ない・押したままなら一覧（ページが重い）', async () => {
+  for (const [period, hold] of [
+    [130, 60],
+    [200, 70],
+  ]) {
+    await withSim({ fifo: false, keyLatency: 40, cmdLatency: 6, period, hold }, async (sim) => {
+      for (let i = 0; i < 10; i++) {
+        await sim.tap({ hold, qAt: 8, qHold: 20 });
+        await sim.run(period - hold);
+      }
+      await sim.run(1500);
+      assert.deepEqual(sim.uiShows, []);
+      assert.equal(sim.activeTabId(), 1);
+      await sim.tap({ hold: 1200 });
+      await sim.run(800);
+      assert.equal(sim.uiShows.length, 1);
+      assert.equal(sim.ui, null);
+    });
+  }
+});
+
+test('乱数で作った操作 100 通り（順番が入れ替わる・既定の遅延 100ms）: 素早い押下で一覧なし・押したままなら一覧・残らない・回数どおり', async () => {
+  const failures = [];
+  for (let seed = 1001; seed <= 1100; seed++) {
+    const r = rng(seed);
+    const int = (lo, hi) => lo + Math.floor(r() * (hi - lo + 1));
+    const fifo = r() < 0.5;
+    const timing = { keyLatency: int(1, 40), cmdLatency: int(2, 40), msgLatency: int(1, 6), wakeMs: int(60, 250), uiLoadMs: int(30, 120), fifo };
+    const actions = Array.from({ length: int(1, 7) }, () => {
+      const qAt = int(3, 10);
+      // 素早い押下: ショートカットから 0.1 秒の判断より前に離す。押したまま: 十分あとまで押す
+      return r() < 0.7
+        ? { kind: 'tap', hold: int(12, qAt + timing.cmdLatency + 60), qAt, gap: int(45, 300) }
+        : { kind: 'hold', hold: int(qAt + timing.cmdLatency + 400, 900), qAt, gap: int(45, 300) };
+    });
+    const asleep = r() < 0.3;
+    try {
+      await withDefault({ ...timing, seed }, async (sim) => {
+        if (asleep) sim.sleepSw();
+        let holds = 0;
+        for (const a of actions) {
+          await sim.tap({ hold: a.hold, qAt: a.qAt, qHold: Math.max(1, Math.min(20, a.hold - a.qAt - 1)) });
+          if (a.kind === 'hold') holds++;
+          await sim.run(a.gap);
+          if (a.kind === 'hold') await sim.run(400);
+        }
+        await sim.run(1500);
+        assert.equal(sim.ui, null, '一覧が残っている');
+        assert.equal(sim.uiShows.length, holds, `一覧の表示回数 ${sim.uiShows.length}（押したままの回は ${holds}）`);
+        assert.equal(sim.activeTabId(), actions.length % 2 === 0 ? 1 : 2, '着いたタブが回数と合わない');
+      });
+    } catch (e) {
+      failures.push(`seed=${seed} ${JSON.stringify({ timing, asleep, actions })}\n  ${e.message.split('\n')[0]}`);
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
