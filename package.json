@@ -6,6 +6,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
-    "test:quick": "node --test --test-skip-pattern=\"乱数|境目|総当たり\" \"test/*.test.js\""
-  }
+    "test:quick": "node --test --test-skip-pattern=\"乱数|境目|総当たり\" \"test/*.test.js\"",
+    "screenshot": "node scripts/screenshot/make.mjs"
+  },
+  "license": "MIT"
 }

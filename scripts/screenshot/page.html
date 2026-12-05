@@ -1,0 +1,95 @@
+<!doctype html>
+<!-- スクリーンショット用の架空のページ。中央に content/overlay.js と同じ枠で一覧（popup.html）を重ねる -->
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #212529;
+        --line: #dee2e6;
+        --muted: #868e96;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #18191b;
+          --fg: #e9ecef;
+          --line: #2c2e33;
+          --muted: #909296;
+        }
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 16px/1.7 -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 28px;
+        padding: 16px 64px;
+        border-bottom: 1px solid var(--line);
+        font-weight: 700;
+      }
+      header span {
+        font-weight: 400;
+        color: var(--muted);
+      }
+      main {
+        max-width: 1040px;
+        margin: 0 auto;
+        padding: 36px 64px;
+      }
+      h1 {
+        font-size: 36px;
+        margin: 0 0 18px;
+      }
+      .hero {
+        height: 280px;
+        border-radius: 14px;
+        background: linear-gradient(115deg, #ff922b, #f06595 38%, #7950f2 68%, #22b8cf);
+        margin-bottom: 26px;
+      }
+      p {
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <header>Example News <span>Technology</span><span>Science</span><span>Culture</span></header>
+    <main>
+      <h1>The quiet art of switching tabs</h1>
+      <div class="hero"></div>
+      <p>
+        Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna
+        aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.
+        Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur.
+      </p>
+      <p>
+        Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.
+        Curabitur pretium tincidunt lacus. Nulla gravida orci a odio. Nullam varius, turpis et commodo pharetra.
+      </p>
+    </main>
+    <script>
+      // content/overlay.js の shadow DOM の中身（make.mjs が埋め込む）
+      const SHADOW = /*SHADOW*/;
+      const host = document.createElement('tab-switcher-overlay');
+      host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:block';
+      const root = host.attachShadow({ mode: 'open' });
+      root.innerHTML = SHADOW;
+      const iframe = root.querySelector('iframe');
+      iframe.src = 'popup/popup.html?mode=overlay#demo';
+      document.body.appendChild(host);
+      // 一覧からの大きさ合わせ（本物は overlay:resize メッセージ）
+      addEventListener('message', (e) => {
+        const [w, h] = e.data?.resize ?? [];
+        if (!(w > 0 && h > 0)) return;
+        iframe.style.setProperty('width', `${Math.ceil(w)}px`);
+        iframe.style.setProperty('height', `${Math.ceil(h)}px`);
+        iframe.classList.add('sized');
+      });
+    </script>
+  </body>
+</html>

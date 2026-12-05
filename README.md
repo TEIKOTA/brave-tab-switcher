@@ -5,7 +5,14 @@ macOS の AltTab や Dia ブラウザのように、**最近使った順（MRU�
 
 - ビルド不要の素の JavaScript（ES modules）。依存パッケージなし
 - テストは Node.js 標準の `node --test`
-- 実ブラウザでの動作確認はまだしていません（下の「手で確かめてほしい項目」を参照）
+- 実ブラウザ（Brave、macOS）で日常的に使っています。確かめた項目は下の「手で確かめてほしい項目」
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img alt="ページの中央に、最近使った順のタブがサムネイル付きで並んだ一覧" src="docs/screenshot-light.png">
+</picture>
+
+スクリーンショットは架空のタブ（example ドメイン）で描いたものです。本物の一覧の HTML・CSS・JS に、偽のタブ一覧とサムネイルを渡してヘッドレスの Chrome で撮っています（`npm run screenshot`、`scripts/screenshot/`）。
 
 ## ファイル構成
 
@@ -34,6 +41,8 @@ karabiner/
   brave-ctrl-tab.json         Karabiner-Elements の例（推奨: Ctrl+Tab → Ctrl+Q）
   brave-ctrl-tab-option.json  代替案（Ctrl+Tab → Option+Q）
 test/                    node --test のテスト
+scripts/screenshot/      README のスクリーンショットを作る（架空のタブで描く）
+docs/                    スクリーンショット
 ```
 
 ## 試し方
@@ -384,7 +393,7 @@ popup.js の DOM 部分、overlay.js、IndexedDB は自動テストしていま�
 
 ## 未確認の点・妥協した点
 
-- **実ブラウザ（Brave）での動作は未確認**です（上の項目を参照）。
+- 実ブラウザでは作者の環境（Brave・macOS）でしか確かめていません（上の項目を参照）。
 - 内部ページでは別ウィンドウになるため、開くのが通常ページより遅く、ウィンドウのアニメーションが入ります。macOS のフルスクリーン中にどこへ出るかは未確認です。
 - 内部ページ（`brave://` など）では離したことを知る手段が無いので、表示の遅延と「一覧を出さずに直前のタブへ」は働きません。遅延なしで別ウィンドウを出し、出る前に離すと開いたまま残ります。
 - 拡張を入れる（再読み込みする）ときに見張りを差し込めなかったタブ（休止中だったタブなど）では、最初の 1 回だけ「ショートカットより前に離した」ことが分からず、一覧が出て残ることがあります。
@@ -394,3 +403,7 @@ popup.js の DOM 部分、overlay.js、IndexedDB は自動テストしていま�
 - 背景タブのサムネイルは「最後に表示していたとき」のままです（上の調査のとおり、軽い手段では撮れません）。
 - ページのズーム倍率を変えているとオーバーレイの大きさもそれに合わせて変わります。
 - シークレットウィンドウは対象外です（拡張がシークレットで許可されていないため）。
+
+## ライセンス
+
+[MIT](LICENSE)

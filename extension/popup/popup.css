@@ -97,6 +97,10 @@ body.window-mode #grid {
   object-position: top center;
   display: block;
 }
+/* display: block が hidden 属性に勝つので、撮っていないタブで壊れた画像の枠が出ないよう明示する */
+.thumb .shot[hidden] {
+  display: none;
+}
 .thumb .placeholder {
   position: absolute;
   inset: 0;
