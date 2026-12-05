@@ -35,18 +35,37 @@ export function displayHost(url) {
 
 /**
  * captureVisibleTab で撮れる（撮ってよい）URL か。
- * brave:// / chrome:// / 拡張ページ / Web ストアなどは API 側で拒否されるので最初から撮らない。
+ * 通常は http(s) / file のみ。brave:// / chrome:// などの内部ページは、ユーザーが
+ * ショートカットやツールバーのボタンで拡張を起動した直後だけ activeTab の権限で撮れるので、
+ * そのときは withActiveTab: true で呼ぶ。Web ストアと拡張ページはどちらの場合も撮らない。
  */
-export function isCapturableUrl(url) {
-  if (!url) return false;
-  let u;
+export function isCapturableUrl(url, { withActiveTab = false } = {}) {
+  const u = parse(url);
+  if (!u || isWebStore(u)) return false;
+  if (['http:', 'https:', 'file:'].includes(u.protocol)) return true;
+  return withActiveTab && ['chrome:', 'brave:'].includes(u.protocol);
+}
+
+/**
+ * content script（中央のオーバーレイ）を差し込めるページか。
+ * 内部ページ・Web ストア・拡張ページには差し込めないので、中央配置の別ウィンドウで代替する。
+ */
+export function isInjectableUrl(url) {
+  const u = parse(url);
+  if (!u || isWebStore(u)) return false;
+  return ['http:', 'https:', 'file:'].includes(u.protocol);
+}
+
+function parse(url) {
+  if (!url) return null;
   try {
-    u = new URL(url);
+    return new URL(url);
   } catch {
-    return false;
+    return null;
   }
-  if (!['http:', 'https:', 'file:'].includes(u.protocol)) return false;
-  if (u.hostname === 'chromewebstore.google.com') return false;
-  if (u.hostname === 'chrome.google.com' && u.pathname.startsWith('/webstore')) return false;
-  return true;
+}
+
+function isWebStore(u) {
+  if (u.hostname === 'chromewebstore.google.com') return true;
+  return u.hostname === 'chrome.google.com' && u.pathname.startsWith('/webstore');
 }

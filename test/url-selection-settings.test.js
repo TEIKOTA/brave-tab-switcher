@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { stripHash, safeOrigin, displayHost, isCapturableUrl } from '../extension/lib/url.js';
+import { stripHash, safeOrigin, displayHost, isCapturableUrl, isInjectableUrl } from '../extension/lib/url.js';
 import {
   cycle,
   initialIndex,
@@ -39,6 +39,23 @@ test('isCapturableUrl: 内部ページ・拡張・Web ストアは撮らない',
     assert.equal(isCapturableUrl(u), false, String(u));
   }
   assert.equal(isCapturableUrl('https://chrome.google.com/other'), true);
+});
+
+test('isCapturableUrl: 起動直後（activeTab あり）は brave:// / chrome:// も撮る。Web ストア・拡張ページは不可', () => {
+  const opt = { withActiveTab: true };
+  assert.equal(isCapturableUrl('brave://newtab/', opt), true);
+  assert.equal(isCapturableUrl('chrome://settings/', opt), true);
+  assert.equal(isCapturableUrl('https://example.com/', opt), true);
+  assert.equal(isCapturableUrl('chrome-extension://abc/x.html', opt), false);
+  assert.equal(isCapturableUrl('https://chromewebstore.google.com/detail/x', opt), false);
+});
+
+test('isInjectableUrl: オーバーレイを出せるのは通常のページだけ', () => {
+  assert.equal(isInjectableUrl('https://example.com/'), true);
+  assert.equal(isInjectableUrl('file:///tmp/a.html'), true);
+  for (const u of ['brave://newtab/', 'chrome://settings/', 'about:blank', 'chrome-extension://a/b', 'https://chromewebstore.google.com/', '']) {
+    assert.equal(isInjectableUrl(u), false, u);
+  }
 });
 
 test('cycle: 両方向に循環する', () => {
@@ -92,4 +109,7 @@ test('sanitizeSettings: 既定値の補完と範囲の丸め', () => {
   assert.equal(s.maxThumbnails, 5000);
   assert.equal(s.maxThumbnailMB, DEFAULT_SETTINGS.maxThumbnailMB);
   assert.equal(s.thumbnailWidth, 160);
+  assert.equal(sanitizeSettings({ refreshIntervalMin: 0 }).refreshIntervalMin, 0, '0 = 定期更新オフを保つ');
+  assert.equal(sanitizeSettings({ refreshIntervalMin: 999 }).refreshIntervalMin, 60);
+  assert.equal(sanitizeSettings({ maxAutoCapturesPerMinute: 0 }).maxAutoCapturesPerMinute, 1);
 });

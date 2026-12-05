@@ -11,6 +11,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maxThumbnailMB: 50,
   /** サムネイルの最大幅（px）。高さは縦横比から決まる */
   thumbnailWidth: 480,
+  /** 表示中のタブを定期的に撮り直す間隔（分）。0 で定期更新しない */
+  refreshIntervalMin: 3,
+  /** 自動撮影（定期更新・内容の変化）の 1 分あたりの上限回数 */
+  maxAutoCapturesPerMinute: 6,
 });
 
 function clampInt(v, min, max, fallback) {
@@ -28,6 +32,8 @@ export function sanitizeSettings(raw = {}) {
     maxThumbnails: clampInt(raw.maxThumbnails, 10, 5000, d.maxThumbnails),
     maxThumbnailMB: clampInt(raw.maxThumbnailMB, 1, 1000, d.maxThumbnailMB),
     thumbnailWidth: clampInt(raw.thumbnailWidth, 160, 1280, d.thumbnailWidth),
+    refreshIntervalMin: clampInt(raw.refreshIntervalMin, 0, 60, d.refreshIntervalMin),
+    maxAutoCapturesPerMinute: clampInt(raw.maxAutoCapturesPerMinute, 1, 30, d.maxAutoCapturesPerMinute),
   };
 }
 

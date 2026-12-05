@@ -29,17 +29,12 @@ body {
   font: 12px/1.4 -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif;
 }
 
-/* ツールバーのポップアップは最大 800×600 なので、それに収める */
+/* overlay（ページ中央の iframe）でも window（中央の別ウィンドウ）でも全体を埋める */
 body {
-  width: 784px;
-  max-height: 590px;
+  height: 100vh;
   display: flex;
   flex-direction: column;
-}
-body.window-mode {
-  width: auto;
-  height: 100vh;
-  max-height: none;
+  overflow: hidden;
 }
 
 #grid {
@@ -50,6 +45,8 @@ body.window-mode {
   overflow-y: auto;
   outline: none;
   justify-content: center;
+  align-content: start;
+  flex: 1;
 }
 
 .card {

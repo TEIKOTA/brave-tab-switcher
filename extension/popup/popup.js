@@ -1,4 +1,8 @@
-// 切り替え UI（ツールバーのポップアップ。開けないときは ?mode=window で小さな別ウィンドウ）
+// 切り替え UI。どちらの表示方法でも画面（ウィンドウ）の中央に出る。
+//   ?mode=overlay … 通常ページ: content script が中央に重ねた iframe の中
+//   ?mode=window  … 内部ページなど: ウィンドウ中央に置いた type=popup の別ウィンドウ
+// URL の #以降は background.js が開くたびに発行する使い捨ての合言葉（nonce）。
+// ページ側が勝手にこの UI を埋め込んでもタブ一覧を受け取れないようにするため。
 
 import {
   cycle,
@@ -16,18 +20,24 @@ import { getThumb, getThumbsByTabKey } from '../lib/thumb-store.js';
  *  離れたように見える場合に、すぐ次の keydown が来たら確定を取り消すため */
 const RELEASE_GRACE_MS = 120;
 
-const isWindowMode = new URLSearchParams(location.search).get('mode') === 'window';
+const mode = new URLSearchParams(location.search).get('mode') === 'overlay' ? 'overlay' : 'window';
+const nonce = location.hash.slice(1);
 const grid = document.getElementById('grid');
 const template = document.getElementById('card-template');
 
 let items = [];
 let cards = [];
 let selected = 0;
+let loaded = false;
+let pendingDelta = 0; // 一覧の読み込み前に届いた「次へ / 前へ」
+let hostTabId = null; // overlay のとき、この iframe を載せているタブ
 let settings = { confirmOnRelease: true };
 let lastCycle = null;
 let confirmTimer = null;
-let confirming = false;
+let closing = false;
 const objectUrls = [];
+
+document.body.classList.add(`${mode}-mode`);
 
 function faviconUrl(pageUrl) {
   const u = new URL(chrome.runtime.getURL('/_favicon/'));
@@ -89,6 +99,10 @@ function doCycle(delta, source) {
   if (isDuplicateCycle(lastCycle, source, now)) return;
   lastCycle = { source, at: now };
   cancelPendingConfirm();
+  if (!loaded) {
+    pendingDelta += delta;
+    return;
+  }
   select(cycle(selected, items.length, delta));
 }
 
@@ -97,23 +111,39 @@ function cancelPendingConfirm() {
   confirmTimer = null;
 }
 
+function scheduleReleaseConfirm() {
+  if (!settings.confirmOnRelease || items.length === 0) return;
+  cancelPendingConfirm();
+  confirmTimer = setTimeout(confirm, RELEASE_GRACE_MS);
+}
+
+/** UI を閉じる。overlay なら載せているページの content script に外してもらう */
+function closeUi() {
+  if (closing) return;
+  closing = true;
+  if (mode === 'overlay') {
+    if (hostTabId != null) {
+      chrome.tabs.sendMessage(hostTabId, { type: 'overlay:close', nonce }, { frameId: 0 }).catch(() => {});
+    }
+  } else {
+    window.close();
+  }
+}
+
 async function confirm() {
   cancelPendingConfirm();
-  if (confirming) return;
+  if (closing || !loaded) return;
   const item = items[selected];
-  if (!item) return window.close();
-  confirming = true;
-  try {
-    await chrome.tabs.update(item.id, { active: true });
-    await chrome.windows.update(item.windowId, { focused: true });
-  } catch (e) {
-    // 開いている間にタブが閉じられた等。一覧を取り直す
-    console.warn('[tab-switcher] switch failed', e);
-    confirming = false;
-    await load();
-    return;
-  }
-  window.close();
+  if (!item) return closeUi();
+  // 切り替え自体は service worker に頼む。overlay の iframe は閉じると同時に消えるので、
+  // ここで tabs.update → windows.update を順に await すると後半が実行されないことがあるため
+  const switching = chrome.runtime
+    .sendMessage({ type: 'switchTo', tabId: item.id, windowId: item.windowId })
+    .catch((e) => console.warn('[tab-switcher] switch failed', e));
+  // overlay は元のタブに残るので先に閉じる（後に回すと、次にそのタブへ戻ったとき一瞬見える）
+  if (mode === 'overlay') closeUi();
+  await switching;
+  closeUi();
 }
 
 async function loadThumbnails(sessionId) {
@@ -138,16 +168,24 @@ async function loadThumbnails(sessionId) {
 }
 
 async function load() {
-  const data = await chrome.runtime.sendMessage({ type: 'getSwitcherData' });
+  const data = await chrome.runtime.sendMessage({ type: 'getSwitcherData', nonce });
   if (!data || data.error) {
     grid.textContent = `読み込みに失敗しました: ${data?.error ?? '応答なし'}`;
     return;
   }
   settings = data.settings;
   items = data.tabs;
+  hostTabId = data.hostTabId;
   render();
-  select(initialIndex(items.length, data.reverse));
+  loaded = true;
+  const start = initialIndex(items.length, data.reverse);
+  select(cycle(start, items.length, (data.extra || 0) + pendingDelta));
+  pendingDelta = 0;
   grid.focus();
+  if (mode === 'overlay' && hostTabId != null) {
+    // ページ側に「準備できた」と伝える → iframe にフォーカスが移り、溜まっていたキー操作が届く
+    chrome.tabs.sendMessage(hostTabId, { type: 'overlay:ready', nonce }, { frameId: 0 }).catch(() => {});
+  }
   loadThumbnails(data.sessionId);
 }
 
@@ -186,7 +224,7 @@ document.addEventListener(
         break;
       case 'Escape':
         e.preventDefault();
-        window.close();
+        closeUi();
         break;
     }
   },
@@ -196,27 +234,34 @@ document.addEventListener(
 document.addEventListener(
   'keyup',
   (e) => {
-    if (!settings.confirmOnRelease || items.length === 0) return;
-    if (isReleaseToConfirm(e)) {
-      cancelPendingConfirm();
-      confirmTimer = setTimeout(confirm, RELEASE_GRACE_MS);
-    }
+    if (isReleaseToConfirm(e)) scheduleReleaseConfirm();
   },
   true,
 );
 
-// ポップアップが開いている間にショートカットが chrome.commands 側で処理された場合の合図
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg?.type === 'cycle') doCycle(msg.delta, 'command');
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // ショートカットが chrome.commands 側で処理された場合の「次へ / 前へ」
+  if (msg?.type === 'cycle') {
+    if (closing) return false;
+    doCycle(msg.delta, 'command');
+    sendResponse({ ok: true });
+    return false;
+  }
+  // overlay の読み込み前にページ側で拾ったキー操作
+  if (msg?.type === 'overlay:key' && msg.nonce === nonce && mode === 'overlay' && sender.tab?.id === hostTabId) {
+    if (msg.action === 'cycle') doCycle(msg.delta, 'page');
+    else if (msg.action === 'release') scheduleReleaseConfirm();
+    else if (msg.action === 'confirm') confirm();
+  }
+  return false;
 });
 
-if (isWindowMode) {
-  document.body.classList.add('window-mode');
-  // 別ウィンドウ方式ではフォーカスが外れたら閉じる（ポップアップと同じ振る舞いにする）
-  window.addEventListener('blur', () => {
-    if (!confirming) window.close();
-  });
-}
+// フォーカスが外れたら閉じる（背景のクリック、別アプリへの切り替え、別タブへの移動など）。
+// overlay は iframe にフォーカスが移ってから blur が起きるので、開いた直後に閉じることはない
+window.addEventListener('blur', () => closeUi());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') closeUi();
+});
 
 window.addEventListener('pagehide', () => objectUrls.forEach((u) => URL.revokeObjectURL(u)));
 

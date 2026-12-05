@@ -33,6 +33,8 @@
       <label>保存件数の上限 <input type="number" id="maxThumbnails" min="10" max="5000" /> 件</label>
       <label>保存容量の上限 <input type="number" id="maxThumbnailMB" min="1" max="1000" /> MB</label>
       <label>最大幅 <input type="number" id="thumbnailWidth" min="160" max="1280" /> px</label>
+      <label>表示中のタブを撮り直す間隔 <input type="number" id="refreshIntervalMin" min="0" max="60" /> 分（0 で定期更新しない）</label>
+      <label>自動撮影（定期更新・内容の変化）の上限 <input type="number" id="maxAutoCapturesPerMinute" min="1" max="30" /> 回／分</label>
       <button id="clear" type="button">保存済みサムネイルをすべて削除</button>
     </fieldset>
 
