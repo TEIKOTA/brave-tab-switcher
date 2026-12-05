@@ -96,7 +96,8 @@
     if (msg.type === 'overlay:ready') {
       dlog('overlay:ready 受信', { queued: queue.map((m) => m.action) });
       ready = true;
-      iframe.focus();
+      // iframe が自分でフォーカスを取れていれば触らない（取り直すと一瞬 blur が起きるため）
+      if (!iframeHasFocus()) iframe.focus();
       const pending = queue;
       queue = [];
       for (const m of pending) chrome.runtime.sendMessage(m).catch(() => {});

@@ -20,6 +20,10 @@ import { dlog as debugLog } from '../lib/debug.js';
 /** 修飾キーを離してから確定するまでの猶予。Karabiner の付け替えで一瞬だけ修飾キーが
  *  離れたように見える場合に、すぐ次の keydown が来たら確定を取り消すため */
 const RELEASE_GRACE_MS = 120;
+/** フォーカスが外れてから「本当に外れた」と判断するまでの待ち時間。
+ *  overlay では親ページが iframe.focus() を呼んだ瞬間などに一瞬だけ blur → focus が起きるため、
+ *  blur だけで閉じると開いた直後に消えてしまう（2026-12-05 のログで確認） */
+const BLUR_GRACE_MS = 150;
 
 const mode = new URLSearchParams(location.search).get('mode') === 'overlay' ? 'overlay' : 'window';
 const nonce = location.hash.slice(1);
@@ -274,7 +278,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // フォーカスが外れたら閉じる（背景のクリック、別アプリへの切り替え、別タブへの移動など）。
 // overlay は iframe にフォーカスが移ってから blur が起きるので、開いた直後に閉じることはない
 window.addEventListener('focus', () => dlog('window focus'));
-window.addEventListener('blur', () => closeUi('blur'));
+window.addEventListener('blur', () => {
+  dlog('window blur');
+  setTimeout(() => {
+    if (document.hasFocus()) dlog('blur は一時的だったので閉じない');
+    else closeUi('blur');
+  }, BLUR_GRACE_MS);
+});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') closeUi('visibility-hidden');
 });
