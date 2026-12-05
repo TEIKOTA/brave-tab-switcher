@@ -9,6 +9,7 @@ import { fitSize, planEviction } from './lib/thumbs.js';
 import { shouldCapture, isAutomatic, consumeBudget, pickPeriodicTargets } from './lib/refresh.js';
 import { centerRect } from './lib/geometry.js';
 import { newLaunch, reducePending, foldIntoLaunch, quickSwitchIndex, isLive } from './lib/session.js';
+import { decideOnArm } from './lib/keystate.js';
 import { loadSettings } from './lib/settings.js';
 import { putThumb, getThumb, listMeta, deleteKeys } from './lib/thumb-store.js';
 import { DEBUG, DEBUG_LOG_KEY, MAX_ENTRIES } from './lib/debug.js';
@@ -272,11 +273,15 @@ async function activeTabOfWindow(windowId) {
 }
 
 /** ショートカット・ツールバーのボタン */
-function requestOpen(reverse, invokedTab) {
-  enqueueSession('command', () => handleCommand(reverse, invokedTab));
+/**
+ * @param commandAt ショートカットを受けた時刻。ページ側の修飾キーの記録と突き合わせて
+ *                  「その回の押下がもう離されたか」を判断するのに使う（chain で待たされる前に測る）
+ */
+function requestOpen(reverse, invokedTab, commandAt = Date.now(), { fromButton = false } = {}) {
+  enqueueSession('command', () => handleCommand(reverse, invokedTab, commandAt, fromButton));
 }
 
-async function handleCommand(reverse, invokedTab) {
+async function handleCommand(reverse, invokedTab, commandAt, fromButton) {
   const delta = reverse ? -1 : 1;
   const current = await getLaunch();
   if (isLive(current, Date.now())) {
@@ -284,7 +289,7 @@ async function handleCommand(reverse, invokedTab) {
     if (await dispatch(current, { type: 'command', delta })) return;
     blog('command: UI が応答しないので新しく開く');
   }
-  await startLaunch(reverse, invokedTab);
+  await startLaunch(reverse, invokedTab, commandAt, fromButton);
 }
 
 /** 進行中の launch にイベントを渡す。UI が応答せず渡せなかったら false */
@@ -326,16 +331,24 @@ async function forwardToUi(launch, ev) {
   return false;
 }
 
-async function startLaunch(reverse, invokedTab) {
+async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
   clearTimeout(delayTimer);
-  let tab = invokedTab?.id != null ? invokedTab : null;
+  // ショートカットが渡してくるタブは押した瞬間のもの。高速に繰り返すと、前の回の切り替えが
+  // 終わる前の（古い）タブのことがあるので、前の回の処理が済んだ今の表示中タブを使い直す
+  let tab = null;
+  const windowId = invokedTab?.windowId;
+  if (windowId != null) tab = await activeTabOfWindow(windowId).catch(() => null);
   if (!tab) {
     const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
     tab = win ? await activeTabOfWindow(win.id) : null;
   }
+  if (!tab) tab = invokedTab?.id != null ? invokedTab : null;
   if (!tab) {
     blog('open: 対象タブが見つからない');
     return;
+  }
+  if (invokedTab?.id != null && invokedTab.id !== tab.id) {
+    blog('open: ショートカットのタブと今の表示中タブが違う（前の回の切り替え直後）', { invoked: invokedTab.id, active: tab.id });
   }
   const settings = await loadSettings();
   const injectable = isInjectableUrl(tab.url);
@@ -349,6 +362,33 @@ async function startLaunch(reverse, invokedTab) {
   });
   await setLaunch(launch);
 
+  // ページ側の見張りを最初に始める（撮影などで遅れるほど、高速な繰り返しで取り違えやすくなるため）。
+  // 返事に入っている修飾キーの記録とショートカットの時刻から、この回の押下がもう離されたかを決める
+  const kw = injectable ? await armKeywatch(tab.id, launch.nonce, commandAt) : null;
+  // ツールバーのボタンは修飾キーを使わないので、常にすぐ一覧を出す
+  const decision = fromButton ? 'show' : decideOnArm(kw, commandAt, settings);
+  blog('open: 開始', {
+    url: tab.url,
+    mode: launch.mode,
+    decision,
+    sinceCommandMs: Date.now() - commandAt,
+    keywatch: kw && {
+      focused: kw.focused,
+      top: kw.top,
+      held: kw.held,
+      // ショートカットを受けた時刻からの相対 ms（負 = それより前）
+      transitions: (kw.transitions || []).map((tr) => `${tr.down ? 'down' : 'up'}@${tr.t - commandAt}`),
+    },
+    delayMs: settings.showDelayMs,
+    reverse,
+  });
+
+  if (decision === 'quickSwitch') {
+    // もう離されている → 一覧を出さずに直前のタブへ。後から届く「離した」は ended なので無視される
+    await dispatch(launch, { type: 'release' });
+    return;
+  }
+
   // 離れる直前の画面を撮る（切り替え後はもう撮れない）。UI を出す前に済ませ、
   // 間に合わなかった撮影結果は写り込みを避けるため捨てる
   const job = { cancelled: false };
@@ -358,23 +398,13 @@ async function startLaunch(reverse, invokedTab) {
   ]);
   job.cancelled = true;
 
-  // ページ側で修飾キーの keyup / Shift を拾えるようにする（内部ページでは不可）
-  const kw = injectable ? await armKeywatch(tab.id, launch.nonce) : null;
-  const useDelay = Boolean(kw) && settings.confirmOnRelease && settings.showDelayMs > 0;
-  blog('open: 開始', {
-    url: tab.url,
-    mode: launch.mode,
-    keywatch: kw,
-    useDelay,
-    delayMs: settings.showDelayMs,
-    reverse,
-  });
-
-  if (useDelay) {
+  if (decision === 'delay') {
+    // 撮影を待った分も遅延に含める（ショートカットからの経過で数える）
+    const remaining = Math.max(0, settings.showDelayMs - (Date.now() - commandAt));
     launch = { ...launch, delayMs: settings.showDelayMs };
     await setLaunch(launch);
     const nonce = launch.nonce;
-    delayTimer = setTimeout(() => enqueueSession('timer', () => onDelayTimer(nonce)), settings.showDelayMs);
+    delayTimer = setTimeout(() => enqueueSession('timer', () => onDelayTimer(nonce)), remaining);
     return;
   }
   // 遅延なし（設定で 0・離して確定がオフ・内部ページ・見張りを差し込めない）→ すぐ出す
@@ -402,9 +432,9 @@ function disarm(launch) {
 }
 
 /** ページの全フレームの keywatch に「見張り開始」を伝える。常駐していなければ差し込む */
-async function armKeywatch(tabId, nonce) {
+async function armKeywatch(tabId, nonce, commandAt) {
   const arm = () =>
-    Promise.race([chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce }), sleep(300).then(() => null)]);
+    Promise.race([chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce, commandAt }), sleep(300).then(() => null)]);
   try {
     const res = await arm();
     if (res?.present) return res;
@@ -664,14 +694,15 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 });
 
 chrome.commands.onCommand.addListener((command, tab) => {
-  blog('command', { command, tabId: tab?.id, url: tab?.url });
+  const commandAt = Date.now();
+  blog('command', { command, tabId: tab?.id, url: tab?.url, at: commandAt });
   // -ctrl は Karabiner で Ctrl+Tab → ⌃Q に付け替えたとき用（修飾キーが Ctrl のまま変わらない）
-  if (command === 'open-switcher' || command === 'open-switcher-ctrl') requestOpen(false, tab);
-  else if (command === 'open-switcher-reverse' || command === 'open-switcher-ctrl-reverse') requestOpen(true, tab);
+  if (command === 'open-switcher' || command === 'open-switcher-ctrl') requestOpen(false, tab, commandAt);
+  else if (command === 'open-switcher-reverse' || command === 'open-switcher-ctrl-reverse') requestOpen(true, tab, commandAt);
 });
 
 // ツールバーのボタンを押したときも同じく中央に開く
-chrome.action.onClicked.addListener((tab) => requestOpen(false, tab));
+chrome.action.onClicked.addListener((tab) => requestOpen(false, tab, Date.now(), { fromButton: true }));
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM) refreshVisibleTabs().catch((e) => console.debug('[tab-switcher] refresh failed', e));
@@ -713,6 +744,27 @@ chrome.runtime.onStartup.addListener(() => {
 });
 chrome.runtime.onInstalled.addListener(() => {
   withState((l) => l);
+  injectKeywatchIntoOpenTabs();
 });
+
+/**
+ * manifest の content_scripts は、拡張を入れた（再読み込みした）時点で開いていたタブには入らない。
+ * そのままだと最初の 1 回は修飾キーの記録が無く「もう離したか」が分からないので、入れておく。
+ */
+async function injectKeywatchIntoOpenTabs() {
+  const tabs = await chrome.tabs.query({ windowType: 'normal' });
+  let ok = 0;
+  await Promise.all(
+    tabs
+      .filter((t) => isInjectableUrl(t.url) && !t.discarded)
+      .map((t) =>
+        chrome.scripting
+          .executeScript({ target: { tabId: t.id, allFrames: true }, files: ['content/keywatch.js'] })
+          .then(() => ok++)
+          .catch(() => {}),
+      ),
+  );
+  blog('keywatch: 開いているタブに差し込んだ', { ok, total: tabs.length });
+}
 
 ensureAlarm().catch((e) => console.debug('[tab-switcher] alarm setup failed', e));
