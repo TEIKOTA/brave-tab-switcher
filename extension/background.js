@@ -812,12 +812,6 @@ function onKeywatchMessage(msg, sender) {
       blog('kw: 対象外のイベント', { ev: ev.type, phase: launch?.phase });
       return;
     }
-    // ページの処理が遅いと、前の回の「離した」が次の回の見張り中に届くことがある。前の回に割り当てた押下の
-    // 「離した」なら捨てる（押し始めを知らない差し込み直後の見張りは pressedAt が 0）
-    if (ev.type === 'release' && msg.pressedAt > 0 && Number.isFinite(launch.claimedBefore) && msg.pressedAt <= launch.claimedBefore) {
-      blog('kw: 前の回の押下の「離した」なので無視', { pressedAt: msg.pressedAt - launch.commandAt });
-      return;
-    }
     blog('kw: イベント', { ev: ev.type, delta: ev.delta, early: msg.early, phase: launch.phase, frameId: sender.frameId });
     if (!(await dispatch(launch, ev))) {
       blog('kw: UI が応答しないので終える');

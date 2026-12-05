@@ -581,3 +581,62 @@ test('乱数で作った操作 100 通り（順番が入れ替わる・既定の
   }
   assert.equal(failures.length, 0, failures.join('\n'));
 });
+
+// --- 守りの処理を狙い撃ちする場面（変異テストで、ほかの試験では触れていなかったもの） ----------------------
+
+test('遅延中に Esc で取り消す → 先読みした一覧が見えないまま片付き、タブも切り替わらない', async () => {
+  for (const settings of [{ showDelayMs: 800 }, { showDelayMs: 400 }]) {
+    await withSim({ settings }, async (sim) => {
+      await sim.keys('+Alt', 15, '+q', 20, '-q', 100, '+Escape', 20, '-Escape', 100, '-Alt');
+      await sim.run(1200);
+      assert.deepEqual(sim.uiShows, []);
+      assert.equal(sim.ui, null, '見えない一覧が残っている');
+      assert.equal(sim.activeTabId(), 1);
+    });
+  }
+});
+
+test('タブが 1 つだけ: 素早く押しても切り替え先が無く、先読みした一覧も残らない', async () => {
+  await withDefault({ tabs: [{ url: A }] }, async (sim) => {
+    await sim.tap({ hold: 50 });
+    await sim.run(1000);
+    assert.deepEqual(sim.uiShows, []);
+    assert.equal(sim.ui, null);
+    assert.equal(sim.activeTabId(), 1);
+  });
+});
+
+test('既知の限界: ページの処理の遅れ（80ms）が「離してから次に押すまで」（45ms）より長いと、2 回目を「押したまま 2 回押した」と区別できない。それでも一覧は残らない', async () => {
+  // 2 回目のショートカットが届いた時点で、ページはまだ 1 回目の「離した」を処理していないので、誰にも分からない。
+  // その場合は一覧を出し（選択は 1 つ先）、離せば確定する。固まったり一覧が残ったりしないことを確かめる
+  for (const fifo of [true, false]) {
+    await withSim({ fifo, keyLatency: 80, cmdLatency: 6 }, async (sim) => {
+      await sim.tap({ hold: 60, qAt: 8, qHold: 20 });
+      await sim.run(45);
+      await sim.tap({ hold: 1300, qAt: 8, qHold: 20 });
+      await sim.run(800);
+      assert.equal(sim.uiShows.length, 1);
+      assert.equal(sim.ui, null, '一覧が残っている');
+    });
+  }
+});
+
+test('順番が入れ替わる: 切り替えの blur が遅れたキー操作を追い越しても、次の押下を取りこぼさない（乱数の種 133 の再現）', async () => {
+  // タブ A で押した ⌥ の処理が、A が裏に回った blur より後になり、A の記録が「押したまま」で残る。
+  // 次に A へ戻って押した ⌥ を新しい押下として記録しないと、その回の「離した」を判断できず一覧が出てしまう
+  await withSim({ fifo: false, keyLatency: 26, cmdLatency: 83, msgLatency: 7, wakeMs: 262, uiLoadMs: 134 }, async (sim) => {
+    for (const [hold, qAt, gap, mod] of [
+      [245, 8, 52, 'Alt'],
+      [110, 5, 375, 'Alt'],
+      [397, 6, 293, 'Alt'],
+      [136, 8, 204, 'Control'],
+    ]) {
+      await sim.tap({ mod, hold, qAt, qHold: 25 });
+      await sim.run(gap);
+    }
+    await sim.run(2000);
+    assert.deepEqual(sim.uiShows, []);
+    assert.equal(sim.ui, null);
+    assert.equal(sim.activeTabId(), 1);
+  });
+});
