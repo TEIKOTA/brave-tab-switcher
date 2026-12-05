@@ -44,6 +44,17 @@
       <p>変更は <code>brave://extensions/shortcuts</code> で行います。 <button id="openShortcuts" type="button">開く</button></p>
     </fieldset>
 
+    <fieldset>
+      <legend>デバッグログ（一時的）</legend>
+      <p>不具合を再現したあと「更新」→「コピー」して、そのまま貼り付けてください。</p>
+      <p>
+        <button id="logRefresh" type="button">更新</button>
+        <button id="logCopy" type="button">コピー</button>
+        <button id="logClear" type="button">消去</button>
+      </p>
+      <textarea id="log" readonly rows="16" style="width: 100%; font: 11px/1.4 ui-monospace, Menlo, monospace"></textarea>
+    </fieldset>
+
     <button id="save" type="button">保存</button>
     <div id="status"></div>
 

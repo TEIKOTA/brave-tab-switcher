@@ -1,5 +1,6 @@
 import { loadSettings, saveSettings } from '../lib/settings.js';
 import { clearThumbs } from '../lib/thumb-store.js';
+import { DEBUG_LOG_KEY, formatEntry } from '../lib/debug.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => {
@@ -54,3 +55,22 @@ $('openShortcuts').addEventListener('click', () => {
 });
 
 init();
+
+// --- 一時的なデバッグログ ---
+async function showLog() {
+  const { [DEBUG_LOG_KEY]: log = [] } = await chrome.storage.local.get(DEBUG_LOG_KEY);
+  $('log').value = log.map(formatEntry).join('\n');
+  $('log').scrollTop = $('log').scrollHeight;
+}
+$('logRefresh').addEventListener('click', showLog);
+$('logCopy').addEventListener('click', async () => {
+  await showLog();
+  await navigator.clipboard.writeText($('log').value);
+  status('ログをコピーしました');
+});
+$('logClear').addEventListener('click', async () => {
+  await chrome.storage.local.remove(DEBUG_LOG_KEY);
+  await showLog();
+  status('ログを消去しました');
+});
+showLog();

@@ -10,9 +10,28 @@
 //   これで、素早く押して離した場合も AltTab と同じく直前のタブへ切り替わる。
 
 (() => {
-  if (globalThis.__tabSwitcherOverlay) return;
+  // 拡張を再読み込みした後も古い版がページに残っていることがある。生きていなければ新しい版で置き換える
+  const existing = globalThis.__tabSwitcherOverlay;
+  if (existing && typeof existing.alive === 'function' && existing.alive()) return;
+  try {
+    existing?.close?.('replaced-by-new-version');
+  } catch {
+    /* 古い版の後始末に失敗しても続ける */
+  }
 
   const MODIFIERS = new Set(['Control', 'Alt', 'Meta']);
+  // 一時的なデバッグログ（lib/debug.js の DEBUG と合わせて切り替える）
+  const DEBUG = true;
+  const dlog = (event, data) => {
+    if (!DEBUG) return;
+    console.log(`[tab-switcher:page] ${event}`, data ?? '');
+    try {
+      chrome.runtime.sendMessage({ type: 'debug:log', entry: { t: Date.now(), ctx: 'page', event, data } }).catch(() => {});
+    } catch {
+      /* 拡張が再読み込みされた後など */
+    }
+  };
+  const keyInfo = (e) => ({ key: e.key, code: e.code, alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey, focusHost: iframeHasFocus(), ready });
   const Z_MAX = '2147483647';
 
   let host = null;
@@ -39,6 +58,7 @@
   }
 
   function onKeyDown(e) {
+    if (host) dlog('keydown', keyInfo(e));
     if (!host || iframeHasFocus()) return;
     if (MODIFIERS.has(e.key)) {
       // 修飾キーが押し直された → 溜めていた「離した」は取り消す（Karabiner の一瞬の離し対策）
@@ -47,7 +67,7 @@
     }
     if (e.key === 'Escape') {
       stop(e);
-      close();
+      close('escape');
     } else if (e.key === 'Tab') {
       // ⌥Q 自体はブラウザのショートカットとして background.js 側に届くので、ここでは数えない（二重送り防止）
       stop(e);
@@ -59,30 +79,34 @@
   }
 
   function onKeyUp(e) {
+    if (host) dlog('keyup', keyInfo(e));
     if (!host || iframeHasFocus()) return;
     if (MODIFIERS.has(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      dlog('release を送る/溜める', { ready, queued: queue.length });
       send({ action: 'release' });
     }
   }
 
   function onVisibility() {
-    if (document.visibilityState === 'hidden') close();
+    if (document.visibilityState === 'hidden') close('visibility-hidden');
   }
 
   function onMessage(msg) {
     if (!host || !msg || msg.nonce !== nonce) return;
     if (msg.type === 'overlay:ready') {
+      dlog('overlay:ready 受信', { queued: queue.map((m) => m.action) });
       ready = true;
       iframe.focus();
       const pending = queue;
       queue = [];
       for (const m of pending) chrome.runtime.sendMessage(m).catch(() => {});
     } else if (msg.type === 'overlay:close') {
-      close();
+      close('ui-requested');
     }
   }
 
   function open(url, n) {
+    dlog('open', { already: Boolean(host), url: location.href });
     if (host) {
       iframe.focus();
       return true;
@@ -127,7 +151,7 @@
     iframe.src = url;
     root.querySelector('.backdrop').addEventListener('mousedown', (e) => {
       e.preventDefault();
-      close();
+      close('backdrop-click');
     });
 
     // 動画の全画面表示などの top layer より上に出すため、使えれば popover で表示する
@@ -136,8 +160,10 @@
       host.setAttribute('popover', 'manual');
       try {
         host.showPopover();
-      } catch {
+        dlog('showPopover 成功');
+      } catch (err) {
         /* 古いブラウザや既に表示中なら通常の fixed 表示のまま */
+        dlog('showPopover 失敗', { error: String(err) });
       }
     }
 
@@ -147,8 +173,9 @@
     return true;
   }
 
-  function close() {
+  function close(reason = 'unknown') {
     if (!host) return;
+    dlog('close', { reason });
     window.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('keyup', onKeyUp, true);
     document.removeEventListener('visibilitychange', onVisibility);
@@ -169,5 +196,12 @@
   }
 
   chrome.runtime.onMessage.addListener(onMessage);
-  globalThis.__tabSwitcherOverlay = { open, close };
+  const alive = () => {
+    try {
+      return Boolean(chrome.runtime?.id);
+    } catch {
+      return false;
+    }
+  };
+  globalThis.__tabSwitcherOverlay = { open, close, alive };
 })();

@@ -15,6 +15,7 @@ import {
 import { stripHash, displayHost } from '../lib/url.js';
 import { pickThumbnail } from '../lib/thumbs.js';
 import { getThumb, getThumbsByTabKey } from '../lib/thumb-store.js';
+import { dlog as debugLog } from '../lib/debug.js';
 
 /** 修飾キーを離してから確定するまでの猶予。Karabiner の付け替えで一瞬だけ修飾キーが
  *  離れたように見える場合に、すぐ次の keydown が来たら確定を取り消すため */
@@ -36,6 +37,8 @@ let lastCycle = null;
 let confirmTimer = null;
 let closing = false;
 const objectUrls = [];
+const dlog = (event, data) => debugLog(mode === 'overlay' ? 'ui-ov' : 'ui-win', event, data);
+const keyInfo = (e) => ({ key: e.key, code: e.code, alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey });
 
 document.body.classList.add(`${mode}-mode`);
 
@@ -96,7 +99,11 @@ function columns() {
 
 function doCycle(delta, source) {
   const now = performance.now();
-  if (isDuplicateCycle(lastCycle, source, now)) return;
+  if (isDuplicateCycle(lastCycle, source, now)) {
+    dlog('cycle: 重複として無視', { delta, source });
+    return;
+  }
+  dlog('cycle', { delta, source, loaded, selected });
   lastCycle = { source, at: now };
   cancelPendingConfirm();
   if (!loaded) {
@@ -112,14 +119,16 @@ function cancelPendingConfirm() {
 }
 
 function scheduleReleaseConfirm() {
+  dlog('release: 確定を予約', { confirmOnRelease: settings.confirmOnRelease, items: items.length, loaded });
   if (!settings.confirmOnRelease || items.length === 0) return;
   cancelPendingConfirm();
   confirmTimer = setTimeout(confirm, RELEASE_GRACE_MS);
 }
 
 /** UI を閉じる。overlay なら載せているページの content script に外してもらう */
-function closeUi() {
+function closeUi(reason = 'unknown') {
   if (closing) return;
+  dlog('closeUi', { reason });
   closing = true;
   if (mode === 'overlay') {
     if (hostTabId != null) {
@@ -134,16 +143,17 @@ async function confirm() {
   cancelPendingConfirm();
   if (closing || !loaded) return;
   const item = items[selected];
-  if (!item) return closeUi();
+  dlog('confirm', { selected, title: item?.title });
+  if (!item) return closeUi('confirm-no-item');
   // 切り替え自体は service worker に頼む。overlay の iframe は閉じると同時に消えるので、
   // ここで tabs.update → windows.update を順に await すると後半が実行されないことがあるため
   const switching = chrome.runtime
     .sendMessage({ type: 'switchTo', tabId: item.id, windowId: item.windowId })
     .catch((e) => console.warn('[tab-switcher] switch failed', e));
   // overlay は元のタブに残るので先に閉じる（後に回すと、次にそのタブへ戻ったとき一瞬見える）
-  if (mode === 'overlay') closeUi();
+  if (mode === 'overlay') closeUi('confirm');
   await switching;
-  closeUi();
+  closeUi('confirm');
 }
 
 async function loadThumbnails(sessionId) {
@@ -168,6 +178,7 @@ async function loadThumbnails(sessionId) {
 }
 
 async function load() {
+  dlog('load 開始', { hasFocus: document.hasFocus() });
   const data = await chrome.runtime.sendMessage({ type: 'getSwitcherData', nonce });
   if (!data || data.error) {
     grid.textContent = `読み込みに失敗しました: ${data?.error ?? '応答なし'}`;
@@ -179,6 +190,7 @@ async function load() {
   render();
   loaded = true;
   const start = initialIndex(items.length, data.reverse);
+  dlog('load 完了', { items: items.length, start, extra: data.extra, pendingDelta, confirmOnRelease: settings.confirmOnRelease, hasFocus: document.hasFocus() });
   select(cycle(start, items.length, (data.extra || 0) + pendingDelta));
   pendingDelta = 0;
   grid.focus();
@@ -194,6 +206,7 @@ async function load() {
 document.addEventListener(
   'keydown',
   (e) => {
+    dlog('keydown', keyInfo(e));
     if (e.isComposing) return;
     if (isModifierKey(e.key)) {
       // 修飾キーが押し直された → 直前の「離した」は Karabiner 由来の一瞬の離しとみなす
@@ -224,7 +237,7 @@ document.addEventListener(
         break;
       case 'Escape':
         e.preventDefault();
-        closeUi();
+        closeUi('escape');
         break;
     }
   },
@@ -234,6 +247,7 @@ document.addEventListener(
 document.addEventListener(
   'keyup',
   (e) => {
+    dlog('keyup', keyInfo(e));
     if (isReleaseToConfirm(e)) scheduleReleaseConfirm();
   },
   true,
@@ -249,6 +263,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   // overlay の読み込み前にページ側で拾ったキー操作
   if (msg?.type === 'overlay:key' && msg.nonce === nonce && mode === 'overlay' && sender.tab?.id === hostTabId) {
+    dlog('ページから受信', { action: msg.action });
     if (msg.action === 'cycle') doCycle(msg.delta, 'page');
     else if (msg.action === 'release') scheduleReleaseConfirm();
     else if (msg.action === 'confirm') confirm();
@@ -258,9 +273,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // フォーカスが外れたら閉じる（背景のクリック、別アプリへの切り替え、別タブへの移動など）。
 // overlay は iframe にフォーカスが移ってから blur が起きるので、開いた直後に閉じることはない
-window.addEventListener('blur', () => closeUi());
+window.addEventListener('focus', () => dlog('window focus'));
+window.addEventListener('blur', () => closeUi('blur'));
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') closeUi();
+  if (document.visibilityState === 'hidden') closeUi('visibility-hidden');
 });
 
 window.addEventListener('pagehide', () => objectUrls.forEach((u) => URL.revokeObjectURL(u)));

@@ -10,6 +10,7 @@ import { shouldCapture, isAutomatic, consumeBudget, pickPeriodicTargets } from '
 import { centerRect } from './lib/geometry.js';
 import { loadSettings } from './lib/settings.js';
 import { putThumb, getThumb, listMeta, deleteKeys } from './lib/thumb-store.js';
+import { DEBUG, DEBUG_LOG_KEY, MAX_ENTRIES } from './lib/debug.js';
 
 const MRU_KEY = 'mru';
 const SWITCHER_PAGE = chrome.runtime.getURL('popup/popup.html');
@@ -35,6 +36,28 @@ const MAX_WINDOWS_PER_ROUND = 4;
 
 const isSwitcherUrl = (url) => Boolean(url && url.startsWith(SWITCHER_PAGE));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// 一時的なデバッグログ（lib/debug.js の DEBUG で切り替え）。全コンテキストのログをここで直列に保存する
+// ---------------------------------------------------------------------------
+
+let logChain = Promise.resolve();
+function appendLog(entry) {
+  if (!DEBUG) return;
+  logChain = logChain
+    .then(async () => {
+      const { [DEBUG_LOG_KEY]: log = [] } = await chrome.storage.local.get(DEBUG_LOG_KEY);
+      log.push(entry);
+      if (log.length > MAX_ENTRIES) log.splice(0, log.length - MAX_ENTRIES);
+      await chrome.storage.local.set({ [DEBUG_LOG_KEY]: log });
+    })
+    .catch(() => {});
+}
+function blog(event, data) {
+  if (!DEBUG) return;
+  console.log(`[tab-switcher:bg] ${event}`, data ?? '');
+  appendLog({ t: Date.now(), ctx: 'bg', event, data });
+}
 
 // ---------------------------------------------------------------------------
 // MRU 状態（すべての更新を 1 本の Promise チェーンで直列化して競合を防ぐ）
@@ -242,7 +265,10 @@ async function openSwitcher(reverse, invokedTab) {
   // 1. もう UI が動いていれば「次へ / 前へ」だけ伝える
   try {
     const res = await chrome.runtime.sendMessage({ type: 'cycle', delta });
-    if (res?.ok) return;
+    if (res?.ok) {
+      blog('open: UI が開いているので cycle を送った', { delta });
+      return;
+    }
   } catch {
     /* 受け手なし = 開いていない */
   }
@@ -251,6 +277,7 @@ async function openSwitcher(reverse, invokedTab) {
   const { launch: prev } = await chrome.storage.session.get('launch');
   if (prev && !prev.consumed && Date.now() - prev.at < LAUNCH_TTL_MS) {
     await chrome.storage.session.set({ launch: { ...prev, extra: (prev.extra || 0) + delta } });
+    blog('open: 開いている途中なので extra に溜めた', { extra: (prev.extra || 0) + delta });
     return;
   }
 
@@ -260,7 +287,10 @@ async function openSwitcher(reverse, invokedTab) {
     const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
     tab = win ? await activeTabOfWindow(win.id) : null;
   }
-  if (!tab) return;
+  if (!tab) {
+    blog('open: 対象タブが見つからない');
+    return;
+  }
 
   const nonce = crypto.randomUUID();
   const overlayPossible = isInjectableUrl(tab.url);
@@ -279,9 +309,12 @@ async function openSwitcher(reverse, invokedTab) {
   if (overlayPossible) {
     // 表示より先に「このタブは撮らない」印を付ける（自動撮影にオーバーレイが写り込まないように）
     await chrome.storage.session.set({ overlay: { tabId: tab.id, at: Date.now(), nonce } });
-    if (await openOverlay(tab, nonce)) return;
+    const ok = await openOverlay(tab, nonce);
+    blog('open: overlay の結果', { ok, tabId: tab.id, url: tab.url });
+    if (ok) return;
     await chrome.storage.session.remove('overlay');
   }
+  blog('open: 中央の別ウィンドウで開く', { overlayPossible, url: tab.url });
   await chrome.storage.session.set({ launch: { ...launch, mode: 'window' } });
   await openCenteredWindow(tab.windowId, nonce);
 }
@@ -299,9 +332,11 @@ async function openOverlay(tab, nonce) {
     return res?.result === true;
   })().catch((e) => {
     console.debug('[tab-switcher] overlay injection failed:', e?.message || e);
+    blog('overlay: 差し込みに失敗', { error: String(e?.message || e) });
     return false;
   });
   const ok = await Promise.race([run, sleep(OVERLAY_INJECT_TIMEOUT_MS).then(() => 'timeout')]);
+  if (ok === 'timeout') blog('overlay: 差し込みが時間切れ', { ms: OVERLAY_INJECT_TIMEOUT_MS });
   if (ok !== 'timeout') return ok;
   // 遅れて出てしまったら、別ウィンドウと二重にならないよう外す
   run.then((late) => {
@@ -424,6 +459,7 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 });
 
 chrome.commands.onCommand.addListener((command, tab) => {
+  blog('command', { command, tabId: tab?.id, url: tab?.url });
   if (command === 'open-switcher') requestOpen(false, tab);
   else if (command === 'open-switcher-reverse') requestOpen(true, tab);
 });
@@ -440,11 +476,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'debug:log' && sender.id === chrome.runtime.id) {
+    appendLog(msg.entry);
+    return false;
+  }
   if (msg?.type === 'getSwitcherData') {
     getSwitcherData(msg, sender).then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
     return true; // 非同期で応答する
   }
   if (msg?.type === 'switchTo' && sender.id === chrome.runtime.id && isSwitcherUrl(sender.url)) {
+    blog('switchTo', { tabId: msg.tabId, windowId: msg.windowId });
     (async () => {
       await chrome.tabs.update(msg.tabId, { active: true });
       await chrome.windows.update(msg.windowId, { focused: true });
