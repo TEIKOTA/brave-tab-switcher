@@ -9,7 +9,14 @@ import { fitSize, planEviction } from './lib/thumbs.js';
 import { shouldCapture, isAutomatic, consumeBudget, pickPeriodicTargets } from './lib/refresh.js';
 import { centerRect } from './lib/geometry.js';
 import { newLaunch, reducePending, foldIntoLaunch, quickSwitchIndex, isLive } from './lib/session.js';
-import { decideOnArm } from './lib/keystate.js';
+import {
+  decideOnArm,
+  pickPressStart,
+  releasedSincePress,
+  releasedForPress,
+  GLITCH_MS,
+  LATE_COMMAND_LOOKBACK_MS,
+} from './lib/keystate.js';
 import { loadSettings } from './lib/settings.js';
 import { putThumb, getThumb, listMeta, deleteKeys } from './lib/thumb-store.js';
 import { DEBUG, DEBUG_LOG_KEY, MAX_ENTRIES } from './lib/debug.js';
@@ -27,6 +34,8 @@ const CAPTURE_DELAY_ON_COMPLETE_MS = 500;
 const CAPTURE_DELAY_ON_CHANGE_MS = 1500;
 /** UI を開く直前の撮影に待つ上限。これを過ぎた撮影結果はオーバーレイが写り込みうるので捨てる */
 const PRE_OPEN_CAPTURE_TIMEOUT_MS = 150;
+/** 遅延が過ぎて一覧を出す直前に、ページの見張りへ問い合わせて待つ上限 */
+const QUERY_KEYWATCH_TIMEOUT_MS = 120;
 /** content script の差し込みに待つ上限。過ぎたら中央の別ウィンドウで開く */
 const OVERLAY_INJECT_TIMEOUT_MS = 500;
 /** オーバーレイ表示中はそのタブを撮らない（写り込み防止）。閉じた通知が来なかった場合の保険の期限 */
@@ -272,24 +281,144 @@ async function activeTabOfWindow(windowId) {
   return tab ?? null;
 }
 
+// 修飾キーの記録（ページの見張りから届いたものを、タブをまたいでまとめる）。
+// 同じキーボードの記録なので合わせてよい。切り替えた直後のタブは切り替え前のタブで起きた押下を
+// 見ていないので、前のタブの記録で補う（SW の起動待ちでショートカットがまとめて届いたときや、
+// 2 回目の押下の途中でタブが切り替わったときに、「まだ押している」と取り違えないため）。
+let keyLog = [];
+const KEYLOG_KEEP_MS = 5000;
+/** この SW が起きた時刻。これに近い時刻に届いたショートカットは、起動待ちで遅れて届いたものとみなす */
+const BOOT_AT = Date.now();
+/** 起動からこの時間内に届いたショートカットは「遅れて届いた」扱い */
+const WOKEN_WINDOW_MS = 400;
+/** 遅れて届いた回を考え直すとき、押し始めを起動のどれだけ前まで探すか */
+const WOKEN_LOOKBACK_MS = 1000;
+/**
+ * この起動で前の回までに割り当てた押下の範囲（この時刻までの down は前の回のもの）。
+ * 押し始めではなく「離した時刻」まで割り当てる。タブが切り替わった直後のページは、続いている押下を
+ * 最初のキー操作で「押した」と記録するので、1 回の押下が複数の down として記録に残ることがあるため。
+ */
+let claimedDownAt = null;
+
+function claim(t) {
+  if (Number.isFinite(t) && !(claimedDownAt >= t)) claimedDownAt = t;
+}
+
+/** 押し始め downAt の押下を離した時刻（まだ離していなければ null） */
+function releaseTimeOf(downAt) {
+  const kw = { held: null, transitions: keyLog };
+  for (let i = 0; i < keyLog.length; i++) {
+    const tr = keyLog[i];
+    if (tr.down || tr.t <= downAt) continue;
+    const next = keyLog[i + 1];
+    if (!next || next.t - tr.t >= GLITCH_MS) return releasedSincePress(kw, downAt) ? tr.t : null;
+  }
+  return null;
+}
+
+/**
+ * 前の回に使った押下を、離した時刻まで割り当てる。押し始めを見ないまま終わった回（downAt が null）は、
+ * 後から見えた押下をその回のものとする。割り当てないと、次の回がその押下（や同じ押下の重複した記録）を
+ * 自分のものとして拾い、「もう離した」と取り違える。
+ */
+function settleClaim(prev) {
+  if (!prev || prev.commandAt == null) return;
+  let downAt = prev.downAt;
+  if (downAt == null) {
+    const from = Number.isFinite(prev.claimedBefore) ? prev.claimedBefore : -Infinity;
+    downAt = keyLog.find((tr) => tr.down && tr.t > from)?.t ?? null;
+  }
+  if (downAt == null) return;
+  claim(downAt);
+  claim(releaseTimeOf(downAt));
+}
+
+/** 受け取ったがまだ処理していないショートカットの数（起動待ちでまとめて届いたときに、何回分さかのぼるか） */
+let queuedCommands = 0;
+
+function noteTransitions(list = []) {
+  const now = Date.now();
+  const seen = new Set(keyLog.map((tr) => `${tr.down}@${tr.t}`));
+  for (const tr of list) {
+    if (!seen.has(`${tr.down}@${tr.t}`)) keyLog.push({ down: tr.down, t: tr.t });
+  }
+  keyLog = keyLog.filter((tr) => now - tr.t < KEYLOG_KEEP_MS).sort((a, b) => a.t - b.t);
+  return keyLog;
+}
+
+/** 見張りの返事に、まとめた記録を合わせる（返事が無ければ記録だけで判断できる形にする） */
+function withKeyLog(kw) {
+  const transitions = noteTransitions(kw?.transitions);
+  return kw ? { ...kw, transitions } : { held: null, transitions };
+}
+
+const fmtTransitions = (list, base) => (list || []).map((tr) => `${tr.down ? 'down' : 'up'}@${tr.t - base}`);
+
 /** ショートカット・ツールバーのボタン */
 /**
  * @param commandAt ショートカットを受けた時刻。ページ側の修飾キーの記録と突き合わせて
  *                  「その回の押下がもう離されたか」を判断するのに使う（chain で待たされる前に測る）
  */
 function requestOpen(reverse, invokedTab, commandAt = Date.now(), { fromButton = false } = {}) {
-  enqueueSession('command', () => handleCommand(reverse, invokedTab, commandAt, fromButton));
+  queuedCommands++;
+  enqueueSession('command', () => {
+    queuedCommands--;
+    return handleCommand(reverse, invokedTab, commandAt, fromButton);
+  });
 }
 
 async function handleCommand(reverse, invokedTab, commandAt, fromButton) {
   const delta = reverse ? -1 : 1;
   const current = await getLaunch();
   if (isLive(current, Date.now())) {
+    if (current.phase === 'pending' && current.commandAt != null && !fromButton) {
+      // 遅延中に次のショートカットが来た。押したまま 2 回押したのか、離して押し直したのかを記録で確かめる。
+      // ページの処理が遅いと「離した」の知らせより次のショートカットが先に届くため、知らせを待たずに見る
+      const kw = withKeyLog(await queryKeywatch(current.tabId, current.nonce, current.commandAt));
+      const earlier = earlierReleasedPress(kw, current);
+      if (earlier != null || releasedForPress(kw, current)) {
+        blog('command: 前の回はもう離されていた → 前の回は一覧なしで切り替え、新しい回として扱う', {
+          transitions: fmtTransitions(kw.transitions, current.commandAt),
+          reassigned: earlier != null,
+        });
+        // 起動待ちで遅れて届いた前の回が、実はもっと前の押下だった → 前の回の押下を付け替え、
+        // 割り当てをその回の前まで戻してから付け直す（後の割り当ての整理で元の押下を使わないように）
+        let prev = current;
+        if (earlier != null) {
+          prev = { ...current, downAt: earlier };
+          await setLaunch(prev);
+          claimedDownAt = Number.isFinite(current.claimedBefore) ? current.claimedBefore : null;
+        }
+        settleClaim(prev);
+        await dispatch(prev, { type: 'release' });
+        await startLaunch(reverse, invokedTab, commandAt, fromButton);
+        return;
+      }
+    }
     blog('command: 進行中の launch に渡す', { phase: current.phase, delta });
     if (await dispatch(current, { type: 'command', delta })) return;
     blog('command: UI が応答しないので新しく開く');
   }
   await startLaunch(reverse, invokedTab, commandAt, fromButton);
+}
+
+/**
+ * この回に最後の押下を割り当てていたが、実はそれより前に「押して離した」押下があった場合、その押し始め。
+ * 無ければ null。ショートカットの通知が遅れて（SW の起動待ち・ブラウザが忙しい）届いた時点で
+ * 次の押下が始まっていると、1 回ずれて割り当てるため。
+ * 遅延中に次のショートカットが来たとき（= 押下が 2 回あった）にだけ使う。1 回しか来なければ
+ * 「少し前に ⌥ だけ押した（⌥+← など）」可能性があるので、付け替えない。
+ */
+function earlierReleasedPress(kw, launch) {
+  if (launch.downAt == null) return null;
+  const from = Number.isFinite(launch.claimedBefore)
+    ? launch.claimedBefore
+    : launch.woken
+      ? BOOT_AT - WOKEN_LOOKBACK_MS
+      : launch.commandAt - LATE_COMMAND_LOOKBACK_MS;
+  if (!(from < launch.downAt)) return null;
+  const cand = kw.transitions.find((tr) => tr.down && tr.t > from && tr.t < launch.downAt);
+  return cand && releasedSincePress(kw, cand.t) ? cand.t : null;
 }
 
 /** 進行中の launch にイベントを渡す。UI が応答せず渡せなかったら false */
@@ -333,6 +462,7 @@ async function forwardToUi(launch, ev) {
 
 async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
   clearTimeout(delayTimer);
+  settleClaim(await getLaunch());
   // ショートカットが渡してくるタブは押した瞬間のもの。高速に繰り返すと、前の回の切り替えが
   // 終わる前の（古い）タブのことがあるので、前の回の処理が済んだ今の表示中タブを使い直す
   let tab = null;
@@ -360,24 +490,44 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
     mode: injectable ? 'overlay' : 'window',
     now: Date.now(),
   });
+  launch = { ...launch, commandAt };
   await setLaunch(launch);
 
   // ページ側の見張りを最初に始める（撮影などで遅れるほど、高速な繰り返しで取り違えやすくなるため）。
   // 返事に入っている修飾キーの記録とショートカットの時刻から、この回の押下がもう離されたかを決める
-  const kw = injectable ? await armKeywatch(tab.id, launch.nonce, commandAt) : null;
+  const reply = injectable ? await armKeywatch(tab.id, launch.nonce, commandAt) : null;
+  const kw = reply && withKeyLog(reply);
+  // この回の押し始め。起動待ちで遅れて届いたなら、まだどの回にも割り当てていない最初の押下
+  const woken = commandAt - BOOT_AT < WOKEN_WINDOW_MS;
+  const downAt = kw
+    ? pickPressStart(kw.transitions, commandAt, {
+        woken,
+        claimedAt: claimedDownAt,
+        queuedAfter: queuedCommands,
+        lookbackMs: LATE_COMMAND_LOOKBACK_MS,
+        notBefore: BOOT_AT - WOKEN_LOOKBACK_MS,
+      })
+    : null;
+  const claimedBefore = claimedDownAt;
+  claim(downAt);
+  launch = { ...launch, downAt, woken, claimedBefore };
+  await setLaunch(launch);
   // ツールバーのボタンは修飾キーを使わないので、常にすぐ一覧を出す
-  const decision = fromButton ? 'show' : decideOnArm(kw, commandAt, settings);
+  const decision = fromButton ? 'show' : decideOnArm(kw, commandAt, settings, { downAt, claimedBefore });
   blog('open: 開始', {
     url: tab.url,
     mode: launch.mode,
     decision,
     sinceCommandMs: Date.now() - commandAt,
+    woken,
+    queuedAfter: queuedCommands,
+    downAt: downAt == null ? null : downAt - commandAt,
     keywatch: kw && {
       focused: kw.focused,
       top: kw.top,
       held: kw.held,
       // ショートカットを受けた時刻からの相対 ms（負 = それより前）
-      transitions: (kw.transitions || []).map((tr) => `${tr.down ? 'down' : 'up'}@${tr.t - commandAt}`),
+      transitions: fmtTransitions(kw.transitions, commandAt),
     },
     delayMs: settings.showDelayMs,
     reverse,
@@ -414,8 +564,35 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
 async function onDelayTimer(nonce) {
   const launch = await getLaunch();
   if (!launch || launch.nonce !== nonce || launch.phase !== 'pending') return;
-  blog('timer: 遅延が過ぎても押されたまま → UI を出す', { delayMs: launch.delayMs });
+  // 念のため、出す直前にページの記録をもう一度見る。「離した」の知らせが何かの理由で
+  // 届かなかった（取りこぼした）だけなら、一覧を出さずに切り替える
+  const reply = launch.mode === 'overlay' ? await queryKeywatch(launch.tabId, nonce, launch.commandAt) : null;
+  const kw = withKeyLog(reply);
+  // この回の押下を一度も見ないまま 0.8 秒たち、いま修飾キーが離れている → 押下の割り当てがずれていた
+  // （ショートカットの通知が押下の間隔より遅れた）か、見えないうちに押して離した。どちらも一覧は要らない
+  const unseen = launch.downAt == null && !kw.transitions.some((tr) => tr.down && !(tr.t <= launch.claimedBefore));
+  if (releasedForPress(kw, launch) || (unseen && reply?.held === false)) {
+    blog('timer: 確かめ直したらもう離されていた → 一覧を出さずに切り替え', {
+      transitions: fmtTransitions(kw.transitions, launch.commandAt),
+    });
+    await dispatch(launch, { type: 'release' });
+    return;
+  }
+  blog('timer: 遅延が過ぎても押されたまま → UI を出す', { delayMs: launch.delayMs, rechecked: Boolean(reply) });
   await dispatch(launch, { type: 'timer' });
+}
+
+/** 常駐している見張りに今の記録を問い合わせる（差し込みはしない。UI を出すのを遅らせないよう短く待つ） */
+async function queryKeywatch(tabId, nonce, commandAt) {
+  try {
+    const res = await Promise.race([
+      chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce, commandAt }),
+      sleep(QUERY_KEYWATCH_TIMEOUT_MS).then(() => null),
+    ]);
+    return res?.present ? res : null;
+  } catch {
+    return null;
+  }
 }
 
 async function runEffects(launch, effects) {
@@ -559,10 +736,21 @@ const KEYWATCH_EVENTS = {
 
 function onKeywatchMessage(msg, sender) {
   const ev = { type: KEYWATCH_EVENTS[msg.type], delta: msg.delta, repeat: msg.repeat };
+  if (msg.type === 'kw:release' && Number.isFinite(msg.releasedAt)) {
+    const notes = [{ down: false, t: msg.releasedAt }];
+    if (msg.pressedAt > 0) notes.push({ down: true, t: msg.pressedAt });
+    noteTransitions(notes);
+  }
   enqueueSession('keywatch', async () => {
     const launch = await getLaunch();
     if (!launch || launch.nonce !== msg.nonce || sender.tab?.id !== launch.tabId || !isLive(launch, Date.now())) {
       blog('kw: 対象外のイベント', { ev: ev.type, phase: launch?.phase });
+      return;
+    }
+    // ページの処理が遅いと、前の回の「離した」が次の回の見張り中に届くことがある。前の回に割り当てた押下の
+    // 「離した」なら捨てる（押し始めを知らない差し込み直後の見張りは pressedAt が 0）
+    if (ev.type === 'release' && msg.pressedAt > 0 && Number.isFinite(launch.claimedBefore) && msg.pressedAt <= launch.claimedBefore) {
+      blog('kw: 前の回の押下の「離した」なので無視', { pressedAt: msg.pressedAt - launch.commandAt });
       return;
     }
     blog('kw: イベント', { ev: ev.type, delta: ev.delta, early: msg.early, phase: launch.phase, frameId: sender.frameId });
@@ -728,6 +916,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       (e) => sendResponse({ error: String(e?.message || e) }),
     );
     return true;
+  }
+  if (msg?.type === 'kw:note' && sender.id === chrome.runtime.id) {
+    const tr = msg.transition;
+    if (tr && typeof tr.down === 'boolean' && Number.isFinite(tr.t)) noteTransitions([tr]);
+    return false;
   }
   if (KEYWATCH_EVENTS[msg?.type] && sender.id === chrome.runtime.id) {
     onKeywatchMessage(msg, sender);

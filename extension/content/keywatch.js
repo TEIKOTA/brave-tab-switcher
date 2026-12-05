@@ -43,6 +43,11 @@
   const TRANSITION_MAX = 32;
   let armed = null; // 合言葉
   let armedAt = 0;
+  /** 見張りを始めた・止めた時刻。この後 NOTE_WINDOW_MS の間は、修飾キーの変化を逐一 SW に知らせる */
+  let lastArmActivity = 0;
+  const NOTE_WINDOW_MS = 1500;
+  /** 修飾キーが最後に押された時刻。blur で held と記録を消しても残す（「離した」を送るかの判断に使う） */
+  let lastDownAt = 0;
 
   const anyHeld = (e) => e.ctrlKey || e.altKey || e.metaKey;
   const keyInfo = (e) => ({ key: e.key, alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, top: isTop });
@@ -56,23 +61,37 @@
     }
   }
 
+  function note(transition) {
+    try {
+      chrome.runtime.sendMessage({ type: 'kw:note', transition }).catch(() => {});
+    } catch {
+      /* 拡張が再読み込みされた */
+    }
+  }
+
   function stop(e) {
     e.preventDefault();
     e.stopImmediatePropagation();
   }
 
-  function setHeld(next) {
+  /** fresh = 修飾キーそのものの keydown（新しい押下）。記録上もう押されていても、新しい押下として残す
+   *  （タブの切り替えの前後で状態が古いまま残っていても、次の押下を取りこぼさないため） */
+  function setHeld(next, fresh = false) {
     const last = transitions[transitions.length - 1];
-    if (!last || last.down !== next) {
+    if (!last || last.down !== next || (fresh && next)) {
       const now = Date.now();
+      if (next) lastDownAt = now;
       transitions.push({ down: next, t: now });
+      // 使っている最中と直後は、変化を SW にも知らせる。切り替えでこのタブが裏に回った後に届いた
+      // 「離した」も、SW が次の回の判断に使えるようにするため（裏のタブにはもう問い合わせない）
+      if (armed || now - lastArmActivity < NOTE_WINDOW_MS) note({ down: next, t: now });
       transitions = transitions.filter((tr) => now - tr.t < TRANSITION_KEEP_MS).slice(-TRANSITION_MAX);
     }
     held = next;
   }
 
   function onKeyDown(e) {
-    setHeld(anyHeld(e) || MODIFIERS.has(e.key));
+    setHeld(anyHeld(e) || MODIFIERS.has(e.key), MODIFIERS.has(e.key) && !e.repeat);
     if (!armed) return;
     dlog('keydown', keyInfo(e));
     if (MODIFIERS.has(e.key)) {
@@ -100,9 +119,12 @@
     else if (MODIFIERS.has(e.key) && !held) {
       // Karabiner の付け替えなどで一瞬だけ離れたように見える場合があるので、
       // GLITCH_MS（lib/keystate.js と同じ値）待ってもまだ離されていれば知らせる
+      // 待っている間に一覧 UI がフォーカスを取ると blur で held が消える（null になる）ので、
+      // held ではなく「離した後に押し直されたか」で判断する（held で見ると「離した」を送り損ね、一覧が残る）
       const releasedAt = Date.now();
+      const pressedAtRelease = lastDownAt; // どの押下の「離した」か（0 = 押し始めを見ていない）
       setTimeout(() => {
-        if (held === false) send('kw:release', { releasedAt });
+        if (lastDownAt <= releasedAt) send('kw:release', { releasedAt, pressedAt: pressedAtRelease });
         else dlog('release: 一瞬で押し直されたので送らない');
       }, GLITCH_MS);
     }
@@ -112,6 +134,7 @@
     if (msg?.type === 'kw:arm') {
       armed = msg.nonce;
       armedAt = Date.now();
+      lastArmActivity = armedAt;
       const focused = document.hasFocus();
       // 「もう離されたか」は service worker がショートカットの時刻と突き合わせて決める（ここでは送らない）
       const reply = () => ({ present: true, focused, held, transitions, at: Date.now(), top: isTop });
@@ -130,6 +153,7 @@
     }
     if (msg?.type === 'kw:disarm' && (!msg.nonce || msg.nonce === armed)) {
       if (armed) dlog('disarm', { afterMs: Date.now() - armedAt, top: isTop });
+      if (armed) lastArmActivity = Date.now();
       armed = null;
     }
     return false;

@@ -44,10 +44,21 @@ test('押し始めを見ていない（差し込んだ直後・別のタブで�
 
 test('decideOnArm: 見張りなし・離して確定がオフ・遅延 0', () => {
   const released = { held: false, transitions: [down(0), up(70)] };
-  assert.equal(decideOnArm(null, 20, settings), 'show');
+  assert.equal(decideOnArm(null, 20, settings), 'quickSwitch', '内部ページなどキーが見えないときは一覧を出さない');
+  assert.equal(decideOnArm(null, 20, { confirmOnRelease: false, showDelayMs: 800 }), 'show', '離して確定がオフなら一覧を出す');
+  assert.equal(decideOnArm(null, 20, { confirmOnRelease: true, showDelayMs: 0 }), 'show', '遅延 0 なら一覧を出す');
   assert.equal(decideOnArm(released, 20, { confirmOnRelease: false, showDelayMs: 800 }), 'show');
   assert.equal(decideOnArm(released, 20, { confirmOnRelease: true, showDelayMs: 0 }), 'quickSwitch', '遅延 0 でも、もう離していれば一覧は出さない');
   assert.equal(decideOnArm({ held: true, transitions: [down(0)] }, 20, { confirmOnRelease: true, showDelayMs: 0 }), 'show');
+});
+
+test('decideOnArm: フォーカスがページの外（アドレスバーなど）なら、記録が古くても一覧を出さない', () => {
+  // 押したままに見える古い記録が残っていても、この回のキーは見えていないので信用しない
+  const stale = { focused: false, held: true, transitions: [] };
+  assert.equal(decideOnArm(stale, 20, settings), 'quickSwitch');
+  const staleUp = { focused: false, held: null, transitions: [] };
+  assert.equal(decideOnArm(staleUp, 20, settings), 'quickSwitch');
+  assert.equal(decideOnArm(stale, 20, { confirmOnRelease: false, showDelayMs: 800 }), 'show');
 });
 
 test('keywatch.js（ES module を読めない content script）の GLITCH_MS が lib と一致している', async () => {
