@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <title>タブ切り替え（試作）の設定</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 14px/1.6 -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif; max-width: 640px; margin: 32px auto; padding: 0 16px; }
+      fieldset { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 8px; margin-bottom: 16px; }
+      label { display: block; margin: 6px 0; }
+      input[type='number'] { width: 6em; }
+      code { font-size: 12px; }
+      #status { min-height: 1.6em; color: #2a8a3a; }
+    </style>
+  </head>
+  <body>
+    <h1>タブ切り替え（試作）の設定</h1>
+
+    <fieldset>
+      <legend>操作</legend>
+      <label><input type="checkbox" id="confirmOnRelease" /> 修飾キー（Ctrl / Option / Cmd）を離したら、選択中のタブに切り替える</label>
+      <label>
+        対象のタブ
+        <select id="scope">
+          <option value="all">すべてのウィンドウ</option>
+          <option value="currentWindow">いまのウィンドウだけ</option>
+        </select>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>サムネイル</legend>
+      <label>保存件数の上限 <input type="number" id="maxThumbnails" min="10" max="5000" /> 件</label>
+      <label>保存容量の上限 <input type="number" id="maxThumbnailMB" min="1" max="1000" /> MB</label>
+      <label>最大幅 <input type="number" id="thumbnailWidth" min="160" max="1280" /> px</label>
+      <button id="clear" type="button">保存済みサムネイルをすべて削除</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>ショートカット</legend>
+      <ul id="shortcuts"></ul>
+      <p>変更は <code>brave://extensions/shortcuts</code> で行います。 <button id="openShortcuts" type="button">開く</button></p>
+    </fieldset>
+
+    <button id="save" type="button">保存</button>
+    <div id="status"></div>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

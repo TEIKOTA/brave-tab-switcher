@@ -1,0 +1,38 @@
+{
+  "title": "Brave: Ctrl+Tab をタブ切り替え拡張（Option+Q）に付け替え",
+  "rules": [
+    {
+      "description": "Brave の中だけ Ctrl+Tab → Option+Q、Ctrl+Shift+Tab → Option+Shift+Q",
+      "manipulators": [
+        {
+          "type": "basic",
+          "from": {
+            "key_code": "tab",
+            "modifiers": { "mandatory": ["control", "shift"] }
+          },
+          "to": [{ "key_code": "q", "modifiers": ["left_option", "left_shift"] }],
+          "conditions": [
+            {
+              "type": "frontmost_application_if",
+              "bundle_identifiers": ["^com\\.brave\\.Browser(\\.beta|\\.nightly)?$"]
+            }
+          ]
+        },
+        {
+          "type": "basic",
+          "from": {
+            "key_code": "tab",
+            "modifiers": { "mandatory": ["control"] }
+          },
+          "to": [{ "key_code": "q", "modifiers": ["left_option"] }],
+          "conditions": [
+            {
+              "type": "frontmost_application_if",
+              "bundle_identifiers": ["^com\\.brave\\.Browser(\\.beta|\\.nightly)?$"]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

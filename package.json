@@ -1,0 +1,10 @@
+{
+  "name": "brave-tab-switcher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Brave 向けプレビュー付きタブ切り替え拡張（試作）。依存パッケージなし",
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}

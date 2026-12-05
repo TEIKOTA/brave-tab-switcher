@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Tab Switcher Preview（試作）",
+  "version": "0.1.0",
+  "description": "最近使った順のタブをサムネイル付きで一覧し、AltTab のように切り替える",
+  "minimum_chrome_version": "127",
+  "permissions": ["tabs", "storage", "favicon"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "タブ切り替え（⌥Q）",
+    "default_popup": "popup/popup.html"
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
+  "commands": {
+    "open-switcher": {
+      "suggested_key": { "default": "Alt+Q", "mac": "Alt+Q" },
+      "description": "タブ切り替えを開く／次のタブへ"
+    },
+    "open-switcher-reverse": {
+      "suggested_key": { "default": "Alt+Shift+Q", "mac": "Alt+Shift+Q" },
+      "description": "タブ切り替えを開く／前のタブへ"
+    }
+  }
+}
