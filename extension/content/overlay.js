@@ -63,9 +63,23 @@
     if (!revealed) {
       revealed = true;
       host.setAttribute('style', hostStyle(true));
+      showOnTop();
       dlog('reveal');
     }
     return true;
+  }
+
+  // 動画の全画面表示などの top layer より上に出すため、使えれば popover で表示する。
+  // 見えない先読みの間は top layer に入れない（ページ側の popover や全画面表示に影響させないため）
+  function showOnTop() {
+    if (typeof host.showPopover !== 'function') return;
+    host.setAttribute('popover', 'manual');
+    try {
+      host.showPopover();
+    } catch (err) {
+      /* 古いブラウザや既に表示中なら通常の fixed 表示のまま */
+      dlog('showPopover 失敗', { error: String(err) });
+    }
   }
 
   function iframeHasFocus() {
@@ -77,15 +91,29 @@
     if (document.visibilityState === 'hidden') close('visibility-hidden');
   }
 
-  function onMessage(msg) {
-    if (!host || !msg || msg.nonce !== nonce) return;
+  function onMessage(msg, _sender, sendResponse) {
+    if (msg?.type === 'overlay:reveal') {
+      sendResponse({ ok: reveal(msg.nonce) });
+      return false;
+    }
+    if (!host || !msg || msg.nonce !== nonce) return false;
     if (msg.type === 'overlay:ready') {
       dlog('overlay:ready 受信', { focusHost: iframeHasFocus() });
       // iframe が自分でフォーカスを取れていれば触らない（取り直すと一瞬 blur が起きるため）
       if (!iframeHasFocus()) iframe.focus();
     } else if (msg.type === 'overlay:close') {
       close('ui-requested');
+    } else if (msg.type === 'overlay:resize') {
+      const w = Number(msg.width);
+      const h = Number(msg.height);
+      if (w > 0 && h > 0) {
+        iframe.style.setProperty('width', `${Math.ceil(w)}px`);
+        iframe.style.setProperty('height', `${Math.ceil(h)}px`);
+        iframe.classList.add('sized');
+      }
+      sendResponse({ ok: true });
     }
+    return false;
   }
 
   function open(url, n, { hidden = false } = {}) {
@@ -108,12 +136,21 @@
     const root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `
       <style>
-        .backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.28); }
+        /* ページは暗くしない（AltTab と同じ）。背景のクリックで閉じるためだけに全面を覆う */
+        .backdrop { position: fixed; inset: 0; background: transparent; }
+        /* 最初は最大の大きさで差し込み、一覧が中身に合わせて縮めてくる（overlay:resize）。
+           縮めるまでは透明なので見えない。後ろのページをぼかして、半透明のパネルにする */
         iframe {
           position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
-          width: min(1000px, 92vw); height: min(680px, 86vh);
-          border: 0; border-radius: 14px; background: transparent;
-          box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35); color-scheme: normal;
+          width: min(1400px, 94vw); height: min(860px, 88vh);
+          max-width: 94vw; max-height: 88vh;
+          border: 0; border-radius: 16px; background: transparent;
+          color-scheme: light dark;
+        }
+        iframe.sized {
+          box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35), 0 0 0 0.5px rgba(0, 0, 0, 0.3);
+          -webkit-backdrop-filter: blur(30px) saturate(1.6);
+          backdrop-filter: blur(30px) saturate(1.6);
         }
       </style>
       <div class="backdrop"></div>
@@ -125,18 +162,8 @@
       close('backdrop-click');
     });
 
-    // 動画の全画面表示などの top layer より上に出すため、使えれば popover で表示する
     (document.body || document.documentElement).appendChild(host);
-    if (typeof host.showPopover === 'function') {
-      host.setAttribute('popover', 'manual');
-      try {
-        host.showPopover();
-        dlog('showPopover 成功');
-      } catch (err) {
-        /* 古いブラウザや既に表示中なら通常の fixed 表示のまま */
-        dlog('showPopover 失敗', { error: String(err) });
-      }
-    }
+    if (!hidden) showOnTop();
 
     document.addEventListener('visibilitychange', onVisibility);
     return true;

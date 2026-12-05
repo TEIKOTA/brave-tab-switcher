@@ -65,8 +65,7 @@ function render() {
     const el = template.content.firstElementChild.cloneNode(true);
     el.dataset.index = String(i);
     el.title = `${item.title}\n${item.url}`;
-    el.querySelector('.title').textContent = item.title || item.url || '(無題)';
-    el.querySelector('.host').textContent = displayHost(item.url);
+    el.querySelector('.title').textContent = item.title || displayHost(item.url) || '(無題)';
     const fav = faviconUrl(item.url);
     el.querySelector('.fav').src = fav;
     el.querySelector('.fav-large').src = fav;
@@ -88,6 +87,34 @@ function render() {
     p.textContent = '切り替えられるタブがありません';
     grid.appendChild(p);
   }
+}
+
+/**
+ * overlay のとき、パネル（iframe）を中身の大きさに縮める（AltTab のように、タブが少なければ小さく出す）。
+ * iframe は最初、最大の大きさで差し込まれるので、いまの大きさを上限として列数を決める。
+ * 縮め終わってから描く（大きいまま一瞬見えないように）。別ウィンドウはウィンドウいっぱいに描く
+ */
+async function fitToContent() {
+  if (mode === 'overlay' && hostTabId != null) {
+    const css = getComputedStyle(grid);
+    const gap = parseFloat(css.columnGap) || 0;
+    const pad = parseFloat(css.paddingLeft) || 0;
+    let width = 360;
+    let height = 140;
+    if (cards.length) {
+      const itemW = cards[0].offsetWidth;
+      const itemH = cards[0].offsetHeight;
+      const fit = Math.floor((window.innerWidth - 2 * pad + gap) / (itemW + gap));
+      const cols = Math.max(1, Math.min(cards.length, fit));
+      const rows = Math.ceil(cards.length / cols);
+      width = cols * itemW + (cols - 1) * gap + 2 * pad;
+      height = Math.min(window.innerHeight, rows * itemH + (rows - 1) * gap + 2 * pad);
+    }
+    await chrome.tabs
+      .sendMessage(hostTabId, { type: 'overlay:resize', nonce, width: Math.ceil(width), height: Math.ceil(height) }, { frameId: 0 })
+      .catch(() => {});
+  }
+  document.body.classList.add('ready');
 }
 
 function select(i) {
@@ -211,6 +238,7 @@ async function load() {
   const data = await chrome.runtime.sendMessage({ type: 'getSwitcherData', nonce });
   if (!data || data.error) {
     grid.textContent = `読み込みに失敗しました: ${data?.error ?? '応答なし'}`;
+    document.body.classList.add('ready');
     return;
   }
   settings = data.settings;
@@ -218,9 +246,14 @@ async function load() {
   hostTabId = data.hostTabId;
   gesture = data.gesture ?? initialGesture();
   render();
+  await fitToContent();
   loaded = true;
   loadThumbnails(data.sessionId);
   dlog('load 完了', { items: items.length, phase: data.phase, extra: data.extra, pendingDelta, confirmOnRelease: settings.confirmOnRelease, hasFocus: document.hasFocus() });
+  if (data.phase === 'ended') {
+    // 先読みした回が、読み込み終わる前に終わっていた（素早く離した）。見せずに閉じる
+    return closeUi('ended-before-load');
+  }
   if (data.phase === 'pending' && !pendingReveal) {
     // 先読み: まだ見えていない。service worker から ui:reveal が来たら見せる
     hidden = true;

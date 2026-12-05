@@ -17,6 +17,7 @@ async function withSim(opts, fn) {
   try {
     await fn(sim);
   } catch (e) {
+    await sim.flushLog();
     e.message += `\n条件: ${JSON.stringify(opts)}\n${sim.explain()}`;
     throw e;
   } finally {
@@ -451,6 +452,7 @@ async function withDefault(opts, fn) {
   try {
     await fn(sim);
   } catch (e) {
+    await sim.flushLog();
     e.message += `\n条件: ${JSON.stringify(opts)}\n${sim.explain()}`;
     throw e;
   } finally {
@@ -459,16 +461,18 @@ async function withDefault(opts, fn) {
 }
 
 for (const timing of TIMINGS) {
-  test(`既定の遅延 100ms: 押したままなら、ショートカットから 0.1 秒ほどで一覧が見える（${timing.name}）`, async () => {
+  test(`既定の遅延 100ms: 押したままなら、⌥ を押してから 0.1 秒ほどで一覧が見える（${timing.name}）`, async () => {
     await withDefault({ ...timing }, async (sim) => {
       const qAt = 15;
       await sim.tap({ hold: 600, qAt });
       await sim.run(800);
       assert.equal(sim.uiShows.length, 1);
-      // ショートカットが SW に届いてから見えるまで。先読みしてあるので、遅延 100ms ＋ 確かめ直しと見せる往復だけ
-      const sinceCommand = sim.uiShows[0].t - (qAt + timing.cmdLatency);
-      const budget = 100 + 4 * (timing.keyLatency + (timing.msgLatency ?? 1)) + 20;
-      assert.ok(sinceCommand >= 100 && sinceCommand <= budget, `ショートカットから ${sinceCommand}ms（上限 ${budget}ms）`);
+      // 遅延は ⌥ を押した時刻（0ms）から測る。ショートカットが届くのがそれより遅ければ、届いた瞬間に出す。
+      // ⌥ を押した時点で先読みしてあるので、そこから先は確かめ直しと見せる往復だけ
+      const t = sim.uiShows[0].t;
+      const from = Math.max(100 + timing.keyLatency, qAt + timing.cmdLatency);
+      const budget = 4 * (timing.keyLatency + (timing.msgLatency ?? 1)) + 20;
+      assert.ok(t >= 100 && t - from <= budget, `一覧が見えた時刻 ${t}ms（${from}ms から ${budget}ms 以内のはず）`);
       assert.equal(sim.ui, null, '離したのに一覧が残っている');
       assert.equal(sim.activeTabId(), 2);
     });
@@ -554,10 +558,14 @@ test('乱数で作った操作 100 通り（順番が入れ替わる・既定の
     const timing = { keyLatency: int(1, 40), cmdLatency: int(2, 40), msgLatency: int(1, 6), wakeMs: int(60, 250), uiLoadMs: int(30, 120), fifo };
     const actions = Array.from({ length: int(1, 7) }, () => {
       const qAt = int(3, 10);
-      // 素早い押下: ショートカットから 0.1 秒の判断より前に離す。押したまま: 十分あとまで押す
-      return r() < 0.7
-        ? { kind: 'tap', hold: int(12, qAt + timing.cmdLatency + 60), qAt, gap: int(45, 300) }
-        : { kind: 'hold', hold: int(qAt + timing.cmdLatency + 400, 900), qAt, gap: int(45, 300) };
+      const mod = r() < 0.5 ? 'Alt' : 'Control';
+      const k = r();
+      // 素早い押下: 修飾キーを押してから 0.1 秒より前に離す。押したまま: 十分あとまで押す。
+      // 後から Q: 修飾キーを先に 0.13〜0.4 秒押しておき、Q を一瞬押す（押した瞬間に一覧が出る）
+      if (k < 0.6) return { kind: 'tap', mod, hold: int(12, 85), qAt, gap: int(45, 300) };
+      if (k < 0.8) return { kind: 'hold', mod, hold: int(qAt + timing.cmdLatency + 400, 900), qAt, gap: int(45, 300) };
+      const lateQ = int(130, 400);
+      return { kind: 'late', mod, hold: lateQ + int(300, 500), qAt: lateQ, gap: int(45, 300) };
     });
     const asleep = r() < 0.3;
     try {
@@ -565,10 +573,10 @@ test('乱数で作った操作 100 通り（順番が入れ替わる・既定の
         if (asleep) sim.sleepSw();
         let holds = 0;
         for (const a of actions) {
-          await sim.tap({ hold: a.hold, qAt: a.qAt, qHold: Math.max(1, Math.min(20, a.hold - a.qAt - 1)) });
-          if (a.kind === 'hold') holds++;
+          await sim.tap({ mod: a.mod, hold: a.hold, qAt: a.qAt, qHold: Math.max(1, Math.min(20, a.hold - a.qAt - 1)) });
+          if (a.kind !== 'tap') holds++;
           await sim.run(a.gap);
-          if (a.kind === 'hold') await sim.run(400);
+          if (a.kind !== 'tap') await sim.run(400);
         }
         await sim.run(1500);
         assert.equal(sim.ui, null, '一覧が残っている');
@@ -637,6 +645,124 @@ test('順番が入れ替わる: 切り替えの blur が遅れたキー操作を
     await sim.run(2000);
     assert.deepEqual(sim.uiShows, []);
     assert.equal(sim.ui, null);
+    assert.equal(sim.activeTabId(), 1);
+  });
+});
+
+// --- 修飾キーを押した時点での先読み（2026-12-05: 遅延は修飾キーを押した時刻から測る） -----------------
+
+test('⌃ を 0.2 秒押してから Q（Tab）を一瞬 → Q を押した瞬間に一覧が出て、離すと直前のタブ', async () => {
+  for (const timing of TIMINGS) {
+    for (const asleep of [false, true]) {
+      for (const mod of ['Control', 'Alt']) {
+        await withDefault({ ...timing, asleep, mod }, async (sim) => {
+          if (asleep) sim.sleepSw();
+          await sim.keys(`+${mod}`, 200, '+q', 20, '-q', 400);
+          assert.equal(sim.uiShows.length, 1);
+          // ⌃ を押した時点で SW を起こして一覧を読み込んであるので、Q から先は往復だけ
+          const sinceQ = sim.uiShows[0].t - 200;
+          const budget = timing.cmdLatency + 4 * (timing.keyLatency + (timing.msgLatency ?? 1)) + 20;
+          assert.ok(sinceQ <= budget, `Q から ${sinceQ}ms（上限 ${budget}ms）`);
+          sim.up(mod);
+          await sim.run(800);
+          assert.equal(sim.ui, null, '離したのに一覧が残っている');
+          assert.equal(sim.activeTabId(), 2);
+        });
+      }
+    }
+  }
+});
+
+test('⌃ を押してから Q を押すまでの時間で、出る・出ないが決まる（両方をすぐ離す）', async () => {
+  for (const qAt of [5, 20, 40, 60, 130, 200, 350]) {
+    await withDefault({ qAt }, async (sim) => {
+      await sim.keys('+Control', qAt, '+q', 15, '-q', 15, '-Control');
+      await sim.run(1000);
+      // 0.1 秒より前に両方離せば出ない。⌃ を 0.1 秒以上押してから Q なら一瞬出る（AltTab と同じ）
+      assert.equal(sim.uiShows.length, qAt + 30 < 100 ? 0 : 1, `⌃ から ${qAt}ms で Q`);
+      assert.equal(sim.ui, null, '一覧が残っている');
+      assert.equal(sim.activeTabId(), 2);
+    });
+  }
+});
+
+test('⌃ / ⌥ だけ押して離す（ショートカットなし）→ 先読みした一覧は見えないまま片付き、タブも変わらない', async () => {
+  for (const mod of ['Control', 'Alt']) {
+    for (const hold of [20, 150, 600, 3000]) {
+      for (const asleep of [false, true]) {
+        await withDefault({ mod, hold, asleep }, async (sim) => {
+          if (asleep) sim.sleepSw();
+          await sim.keys(`+${mod}`, hold, `-${mod}`);
+          await sim.run(1000);
+          assert.deepEqual(sim.uiShows, []);
+          assert.equal(sim.ui, null, '見えない一覧が残っている');
+          assert.equal(sim.activeTabId(), 1);
+        });
+      }
+    }
+  }
+});
+
+test('⌃A など、ページで使う組み合わせ → 一覧は出ず、先読みも残らない。直後の ⌃Q はいつもどおり', async () => {
+  await withDefault({}, async (sim) => {
+    for (const key of ['a', 'e', 'k', 'n']) await sim.keys('+Control', 30, `+${key}`, 20, `-${key}`, 30, '-Control', 80);
+    await sim.run(800);
+    assert.deepEqual(sim.uiShows, []);
+    assert.equal(sim.ui, null);
+    assert.equal(sim.activeTabId(), 1);
+    // ⌃ を押したまま A → そのまま Q（押し直さない）。ページのキーで先読みを取り消した後でも、遅延して一覧が出る
+    await sim.keys('+Control', 30, '+a', 20, '-a', 30, '+q', 20, '-q', 500);
+    assert.equal(sim.uiShows.length, 1);
+    sim.up('Control');
+    await sim.run(800);
+    assert.equal(sim.ui, null);
+    assert.equal(sim.activeTabId(), 2);
+  });
+});
+
+test('⌃ を押したまま別のタブへ（マウスなど）→ 先読みは片付き、そのタブで ⌃Q しても一覧は 1 つだけ', async () => {
+  await withDefault({}, async (sim) => {
+    await sim.keys('+Control', 50);
+    await sim.activate(3);
+    await sim.run(50);
+    sim.up('Control');
+    await sim.run(800);
+    assert.equal(sim.ui, null, '前のタブの見えない一覧が残っている');
+    await sim.keys('+Control', 200, '+q', 20, '-q', 300);
+    assert.equal(sim.uiShows.length, 1);
+    assert.equal(sim.uiShows[0].tabId, 3);
+    sim.up('Control');
+    await sim.run(800);
+    assert.equal(sim.ui, null);
+    assert.equal(sim.activeTabId(), 1);
+  });
+});
+
+test('⌃ だけ押して離し、すぐ押し直して ⌃Q を素早く → 一覧は出ない（押し直した時刻から測る）', async () => {
+  for (const timing of TIMINGS) {
+    for (const [first, gap] of [
+      [150, 60],
+      [300, 150],
+      [500, 300],
+    ]) {
+      await withDefault({ ...timing, first, gap }, async (sim) => {
+        await sim.keys('+Control', first, '-Control', gap, '+Control', 10, '+q', 15, '-q', 20, '-Control');
+        await sim.run(1000);
+        assert.deepEqual(sim.uiShows, [], '前の押下から測って一覧を出してしまった');
+        assert.equal(sim.ui, null);
+        assert.equal(sim.activeTabId(), 2);
+      });
+    }
+  }
+});
+
+test('⌃ を押したまま ⌃A・⌃E を続けて打つ → その間に先読みした一覧は片付く（押しっぱなしでも残さない）', async () => {
+  await withDefault({}, async (sim) => {
+    await sim.keys('+Control', 30, '+a', 20, '-a', 60, '+e', 20, '-e', 700);
+    assert.equal(sim.ui, null, '⌃ を押している間、見えない一覧が残っている');
+    sim.up('Control');
+    await sim.run(500);
+    assert.deepEqual(sim.uiShows, []);
     assert.equal(sim.activeTabId(), 1);
   });
 });

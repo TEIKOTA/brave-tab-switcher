@@ -453,8 +453,12 @@ class Sim {
       this.toPage(() => {
         const tab = this.tabs.get(tabId);
         if (msg.type?.startsWith('overlay:')) {
-          // overlay.js のメッセージ: close だけ写す（ready はフォーカスの移動で、uiActivate が写している）
+          // overlay.js のメッセージ: close と reveal を写す（ready はフォーカスの移動で、uiActivate が写している）
           if (msg.type === 'overlay:close' && this.ui?.nonce === msg.nonce) this.closeUi('overlay:close');
+          if (msg.type === 'overlay:reveal') {
+            const ok = this.ui?.mode === 'overlay' && this.ui.tabId === tabId ? this.revealUi(msg.nonce) : false;
+            return this.after(this.o.msgLatency, () => resolve({ ok }));
+          }
           return resolve(undefined);
         }
         const frames = (tab?.frames ?? []).filter(
@@ -520,8 +524,12 @@ class Sim {
    */
   openUi(mode, tabId, nonce, { hidden = false } = {}) {
     if (this.ui) {
-      if (this.ui.nonce === nonce && !hidden) this.revealUi(nonce);
-      return;
+      if (this.ui.nonce === nonce) {
+        if (!hidden) this.revealUi(nonce);
+        return;
+      }
+      // overlay.js と同じく、前の回の一覧（片付け損ねた先読みなど）が残っていたら作り直す
+      this.closeUi('replaced-by-next');
     }
     const ui = {
       mode,
@@ -547,6 +555,7 @@ class Sim {
       ui.settings = data.settings;
       ui.loaded = true;
       this.markShown(ui);
+      if (data.phase === 'ended') return this.closeUi('ended-before-load');
       if (data.phase === 'pending' && !ui.pendingReveal) {
         ui.selected = cycle(initialIndex(ui.items.length, data.reverse), ui.items.length, data.extra || 0);
         this.log('UI 先読み完了（見えないまま待つ）');
@@ -736,6 +745,14 @@ class Sim {
     const rest = hold - qAt - qHold;
     if (rest > 0) await this.run(rest);
     this.up(mod);
+  }
+
+  /** SW がメモリに溜めているデバッグログを storage.local に書き出させる */
+  async flushLog() {
+    if (this.swAsleep || !this.sw) return;
+    await new Promise((resolve) => {
+      for (const f of this.sw.chrome.runtime.onMessage.listeners) f({ type: 'debug:flush' }, { id: EXT_ID }, resolve);
+    });
   }
 
   /** SW のデバッグログ（storage.local）の判断部分 */

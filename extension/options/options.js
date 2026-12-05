@@ -61,6 +61,8 @@ init();
 
 // --- 一時的なデバッグログ ---
 async function showLog() {
+  // service worker はログをメモリに溜めてからまとめて書くので、先に書き出させる
+  await chrome.runtime.sendMessage({ type: 'debug:flush' }).catch(() => {});
   const { [DEBUG_LOG_KEY]: log = [] } = await chrome.storage.local.get(DEBUG_LOG_KEY);
   $('log').value = log.map(formatEntry).join('\n');
   $('log').scrollTop = $('log').scrollHeight;

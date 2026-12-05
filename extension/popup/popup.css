@@ -1,19 +1,27 @@
+/* AltTab に寄せた見た目: 半透明のパネル（後ろはページ側の iframe の backdrop-filter でぼかす）、
+   大きめのサムネイル、選んだものは角丸のハイライト。明暗は OS の設定に合わせる */
 :root {
   color-scheme: light dark;
-  --bg: #f4f4f6;
-  --card: #ffffff;
+  --panel: rgba(236, 236, 238, 0.82);
   --fg: #1d1d1f;
   --muted: #6e6e73;
-  --accent: #fb542b; /* Brave のオレンジに寄せる */
-  --border: rgba(0, 0, 0, 0.08);
+  --highlight: rgba(0, 0, 0, 0.1);
+  --highlight-edge: rgba(0, 0, 0, 0.14);
+  --thumb-bg: rgba(0, 0, 0, 0.06);
+  --thumb-edge: rgba(0, 0, 0, 0.1);
+  --item-w: 216px;
+  --gap: 6px;
+  --pad: 14px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1c1c1e;
-    --card: #2c2c2e;
+    --panel: rgba(36, 36, 38, 0.8);
     --fg: #f5f5f7;
     --muted: #a1a1a6;
-    --border: rgba(255, 255, 255, 0.08);
+    --highlight: rgba(255, 255, 255, 0.16);
+    --highlight-edge: rgba(255, 255, 255, 0.2);
+    --thumb-bg: rgba(255, 255, 255, 0.06);
+    --thumb-edge: rgba(255, 255, 255, 0.08);
   }
 }
 
@@ -24,51 +32,62 @@
 html,
 body {
   margin: 0;
-  background: var(--bg);
+  /* 大きさが決まるまでは何も描かない（overlay は中身に合わせて iframe を縮めてから見せる） */
+  background: transparent;
   color: var(--fg);
-  font: 12px/1.4 -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif;
+  font: 12.5px/1.35 -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif;
+  -webkit-font-smoothing: antialiased;
 }
 
-/* overlay（ページ中央の iframe）でも window（中央の別ウィンドウ）でも全体を埋める */
 body {
   height: 100vh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  visibility: hidden;
+}
+body.ready {
+  visibility: visible;
+  background: var(--panel);
 }
 
 #grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, 180px);
-  gap: 12px;
-  padding: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-content: flex-start;
+  gap: var(--gap);
+  padding: var(--pad);
   overflow-y: auto;
   outline: none;
-  justify-content: center;
-  align-content: start;
   flex: 1;
+  scrollbar-width: thin;
+}
+/* 中身がパネルより低いときは上下の中央に置く（別ウィンドウで開いたとき） */
+body.window-mode #grid {
+  align-content: center;
 }
 
 .card {
-  width: 180px;
-  background: var(--card);
-  border: 2px solid transparent;
-  border-radius: 10px;
-  padding: 6px;
-  cursor: pointer;
-  box-shadow: 0 1px 2px var(--border);
+  width: var(--item-w);
+  flex: none;
+  padding: 8px 8px 7px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  cursor: default;
 }
 .card.selected {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
+  background: var(--highlight);
+  border-color: var(--highlight-edge);
 }
 
 .thumb {
   width: 100%;
   aspect-ratio: 16 / 10;
-  border-radius: 6px;
+  border-radius: 7px;
   overflow: hidden;
-  background: var(--bg);
+  background: var(--thumb-bg);
+  box-shadow: 0 0 0 0.5px var(--thumb-edge), 0 2px 8px rgba(0, 0, 0, 0.18);
   position: relative;
 }
 .thumb .shot {
@@ -89,22 +108,24 @@ body {
   display: none;
 }
 .fav-large {
-  width: 32px;
-  height: 32px;
-  opacity: 0.85;
+  width: 40px;
+  height: 40px;
+  opacity: 0.9;
 }
 .card.stale .shot {
   opacity: 0.6;
 }
 .card.discarded {
-  opacity: 0.7;
+  opacity: 0.6;
 }
 
 .meta {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: 7px;
+  padding: 0 2px;
 }
 .fav {
   width: 16px;
@@ -115,19 +136,11 @@ body {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-weight: 600;
-}
-.host {
-  color: var(--muted);
-  font-size: 11px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  padding-left: 22px;
+  min-width: 0;
 }
 
 .empty {
-  grid-column: 1 / -1;
+  width: 100%;
   padding: 24px;
   text-align: center;
   color: var(--muted);

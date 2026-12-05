@@ -19,6 +19,8 @@
   if (existing && typeof existing.alive === 'function' && existing.alive()) return;
 
   const MODIFIERS = new Set(['Control', 'Alt', 'Meta']);
+  /** ショートカットに使う修飾キー。押した瞬間に SW へ知らせ、一覧を見えないまま先読みさせる */
+  const PRIME_KEYS = new Set(['Control', 'Alt']);
   /** lib/keystate.js の GLITCH_MS と合わせる（content script は ES module を読み込めないため） */
   const GLITCH_MS = 40;
   const isTop = window === window.top;
@@ -48,6 +50,8 @@
   const NOTE_WINDOW_MS = 1500;
   /** 修飾キーが最後に押された時刻。blur で held と記録を消しても残す（「離した」を送るかの判断に使う） */
   let lastDownAt = 0;
+  /** この押下で kw:prime を送った（離した・ほかのキーを押したら kw:unprime で取り消す） */
+  let primeSent = false;
 
   const anyHeld = (e) => e.ctrlKey || e.altKey || e.metaKey;
   const keyInfo = (e) => ({ key: e.key, alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, top: isTop });
@@ -67,6 +71,20 @@
     } catch {
       /* 拡張が再読み込みされた */
     }
+  }
+
+  function sendRaw(msg) {
+    try {
+      chrome.runtime.sendMessage(msg).catch(() => {});
+    } catch {
+      /* 拡張が再読み込みされた */
+    }
+  }
+
+  function unprime(reason) {
+    if (!primeSent) return;
+    primeSent = false;
+    sendRaw({ type: 'kw:unprime', reason });
   }
 
   function stop(e) {
@@ -92,7 +110,17 @@
 
   function onKeyDown(e) {
     setHeld(anyHeld(e) || MODIFIERS.has(e.key), MODIFIERS.has(e.key) && !e.repeat);
-    if (!armed) return;
+    if (!armed) {
+      if (PRIME_KEYS.has(e.key) && !e.repeat && !primeSent) {
+        // ⌃ / ⌥ を押した → ショートカット（⌃Q など）が来るかもしれないので、SW に一覧を先読みさせる
+        primeSent = true;
+        sendRaw({ type: 'kw:prime', t: lastDownAt });
+      } else if (!MODIFIERS.has(e.key) && e.key !== 'Shift') {
+        // ページにキーが届いた = ショートカットではない（⌃A など）
+        unprime('other-key');
+      }
+      return;
+    }
     dlog('keydown', keyInfo(e));
     if (MODIFIERS.has(e.key)) {
       send('kw:modDown');
@@ -113,6 +141,7 @@
   function onKeyUp(e) {
     // keyup では離したキー自身のフラグはもう落ちている
     setHeld(anyHeld(e));
+    if (!held) unprime('released');
     if (!armed) return;
     dlog('keyup', keyInfo(e));
     if (e.key === 'Shift') send('kw:shiftUp');
@@ -163,6 +192,7 @@
   window.addEventListener('keyup', onKeyUp, true);
   // 別のアプリやタブに移った間のキー操作は見えないので、状態を「不明」に戻す
   window.addEventListener('blur', () => {
+    unprime('blur');
     held = null;
     transitions = [];
   });

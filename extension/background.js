@@ -17,7 +17,7 @@ import {
   GLITCH_MS,
   LATE_COMMAND_LOOKBACK_MS,
 } from './lib/keystate.js';
-import { loadSettings } from './lib/settings.js';
+import { loadSettings as readSettings, sanitizeSettings } from './lib/settings.js';
 import { putThumb, getThumb, listMeta, deleteKeys } from './lib/thumb-store.js';
 import { DEBUG, DEBUG_LOG_KEY, MAX_ENTRIES } from './lib/debug.js';
 
@@ -41,6 +41,13 @@ const OVERLAY_FLAG_TTL_MS = 2 * 60 * 1000;
 /** 定期更新で 1 回に撮るウィンドウ数の上限 */
 const MAX_WINDOWS_PER_ROUND = 4;
 
+/** 設定はメモリに置いておく（一覧を出すたびに storage を読むと、その分だけ表示が遅れる）。変更は onChanged で反映 */
+let settingsCache = null;
+async function loadSettings() {
+  settingsCache ??= await readSettings();
+  return settingsCache;
+}
+
 const isSwitcherUrl = (url) => Boolean(url && url.startsWith(SWITCHER_PAGE));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -48,17 +55,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 一時的なデバッグログ（lib/debug.js の DEBUG で切り替え）。全コンテキストのログをここで直列に保存する
 // ---------------------------------------------------------------------------
 
+// 1 件ごとに storage を読み書きすると、操作のたびに数十回の読み書きが設定や MRU の読み書きの前に並び、
+// 一覧を出すのが大きく遅れていた（2026-12-05）。メモリに溜めて、落ち着いてからまとめて書く
+const LOG_FLUSH_MS = 1000;
+let logBuffer = [];
+let logTimer = null;
 let logChain = Promise.resolve();
 function appendLog(entry) {
   if (!DEBUG) return;
+  logBuffer.push(entry);
+  clearTimeout(logTimer);
+  logTimer = setTimeout(flushLog, LOG_FLUSH_MS);
+}
+function flushLog() {
+  clearTimeout(logTimer);
+  const entries = logBuffer;
+  logBuffer = [];
   logChain = logChain
     .then(async () => {
+      if (!entries.length) return;
       const { [DEBUG_LOG_KEY]: log = [] } = await chrome.storage.local.get(DEBUG_LOG_KEY);
-      log.push(entry);
+      log.push(...entries);
       if (log.length > MAX_ENTRIES) log.splice(0, log.length - MAX_ENTRIES);
       await chrome.storage.local.set({ [DEBUG_LOG_KEY]: log });
     })
     .catch(() => {});
+  return logChain;
 }
 function blog(event, data) {
   if (!DEBUG) return;
@@ -480,15 +502,19 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
   }
   const settings = await loadSettings();
   const injectable = isInjectableUrl(tab.url);
+  // 修飾キーを押した時点で先読みしておいた一覧があれば、それをこの回の一覧として使う
+  const adopted = injectable && primed?.tabId === tab.id ? takePrime() : null;
+  if (primed) dropPrime(primed, 'other-tab');
   let launch = newLaunch({
-    nonce: crypto.randomUUID(),
+    nonce: adopted?.nonce ?? crypto.randomUUID(),
     reverse,
     tabId: tab.id,
     windowId: tab.windowId,
     mode: injectable ? 'overlay' : 'window',
     now: Date.now(),
   });
-  launch = { ...launch, commandAt };
+  launch = { ...launch, commandAt, prewarm: Boolean(adopted), consumed: Boolean(adopted?.consumed) };
+  if (adopted) prewarms.set(launch.nonce, adopted.ready);
   await setLaunch(launch);
 
   // ページ側の見張りを最初に始める（撮影などで遅れるほど、高速な繰り返しで取り違えやすくなるため）。
@@ -528,6 +554,7 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
       transitions: fmtTransitions(kw.transitions, commandAt),
     },
     delayMs: settings.showDelayMs,
+    primed: adopted ? { sincePrimeMs: Date.now() - adopted.at, consumed: adopted.consumed } : null,
     reverse,
   });
 
@@ -544,13 +571,28 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
   enqueueCapture(tab.windowId, tab.id, { reason: 'command', noWait: true, job });
 
   if (decision === 'delay') {
+    // 遅延は修飾キーを押した時刻から測る（AltTab と同じ考え方: ⌃ を押してから 0.1 秒たっていれば、
+    // Tab を押した瞬間に出す。⌃ を押してすぐ Tab を押し、両方 0.1 秒以内に離せば出さない）。
+    // 押した時刻は、その押下でページが実際に受けた ⌃ / ⌥ の keydown（先読みの知らせ）だけを信じる。
+    // 記録から推測した押し始め（downAt）は古い押下のことがあり、それで測ると一覧が早く出すぎるため。
+    // 使えなければショートカットの時刻から測る（出るのが遅くなる側に倒す）
+    const pressAt =
+      adopted && adopted.releasedAt == null && Number.isFinite(adopted.downAt) && adopted.downAt <= commandAt
+        ? adopted.downAt
+        : commandAt;
+    const remaining = settings.showDelayMs - (Date.now() - pressAt);
     // 遅延の間に一覧を見えない状態で読み込んでおく（先読み）。時間が来たら見せるだけにして、
     // 押してから表示までの待ちを遅延の分だけにする。素早く離したら見えないまま片付ける
     launch = { ...launch, delayMs: settings.showDelayMs, prewarm: launch.mode === 'overlay' };
     await setLaunch(launch);
     const nonce = launch.nonce;
-    if (launch.prewarm) prewarmOverlay(tab, nonce);
-    const remaining = Math.max(0, settings.showDelayMs - (Date.now() - commandAt));
+    if (launch.prewarm && !adopted) prewarmOverlay(tab, nonce);
+    if (remaining <= 0) {
+      // 修飾キーを押してから遅延の分はもう過ぎていて、まだ押されている → すぐ出す
+      blog('open: 修飾キーを押してから遅延が過ぎている → すぐ出す', { sincePressMs: Date.now() - pressAt });
+      await dispatch(launch, { type: 'timer' });
+      return;
+    }
     delayTimer = setTimeout(() => enqueueSession('timer', () => onDelayTimer(nonce)), remaining);
     return;
   }
@@ -634,15 +676,96 @@ function prewarmOverlay(tab, nonce) {
   prewarms.set(nonce, p);
 }
 
+// --- 修飾キーを押した時点での先読み（prime） ------------------------------------
+// ⌃ / ⌥ を押した瞬間にページの見張りが kw:prime を送ってくる。SW を起こし、見えない一覧を差し込んで
+// 読み込ませておく。ショートカットが来たらその一覧を見せるだけなので、押したまま Tab を押した瞬間に出せる。
+// ショートカットが来ないまま離した・ほかのキーを押した（⌃A など）ら、少し待ってから片付ける。
+
+/**
+ * { tabId, nonce, at, downAt, releasedAt, ready: Promise<boolean>, consumed, timer }
+ * downAt … ページが受けた ⌃ / ⌥ の keydown の時刻。遅延はここから測る（その押下が続いている間だけ）
+ */
+let primed = null;
+/** 離した知らせ（kw:unprime）からこの時間たってもショートカットが来なければ片付ける。
+ *  ショートカットの通知がページの「離した」より遅れて届くことがあるため、すぐには消さない */
+const PRIME_RELEASE_GRACE_MS = 400;
+/** 押しっぱなしで放置されたときの上限 */
+const PRIME_MAX_MS = 15_000;
+
+function onPrime(msg, sender) {
+  const tabId = sender.tab?.id;
+  if (Number.isFinite(msg.t)) noteTransitions([{ down: true, t: msg.t }]);
+  enqueueSession('prime', async () => {
+    if (tabId == null || !isInjectableUrl(sender.tab.url)) return;
+    if (primed && primed.tabId === tabId) {
+      // まだ片付けていない先読みがある → 使い回す（新しい押下として測り直す）
+      primed.downAt = Number.isFinite(msg.t) ? msg.t : Date.now();
+      primed.releasedAt = null;
+      armPrimeTimer(primed, PRIME_MAX_MS);
+      return;
+    }
+    if (isLive(await getLaunch(), Date.now())) return; // 表示中・遅延中は要らない
+    if (primed) dropPrime(primed, 'other-tab');
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab?.active) return;
+    const p = {
+      tabId,
+      nonce: crypto.randomUUID(),
+      at: Date.now(),
+      downAt: Number.isFinite(msg.t) ? msg.t : Date.now(),
+      releasedAt: null,
+      consumed: false,
+      timer: null,
+    };
+    primed = p;
+    armPrimeTimer(p, PRIME_MAX_MS);
+    p.ready = openOverlay(tab, p.nonce, { hidden: true }).then(async (ok) => {
+      // 差し込み終わる前に片付けた・引き取った回がもう終わっていたなら外す（見えない一覧を残さない）
+      const cur = await getLaunch();
+      const used = primed === p || (cur && cur.nonce === p.nonce && cur.phase !== 'ended');
+      if (ok && !used) closeOverlayIn(tabId, p.nonce);
+      blog('prime: 見えない一覧を差し込んだ', { ok, used, adopted: Boolean(p.adopted), ms: Date.now() - p.at });
+      return ok;
+    });
+  });
+}
+
+function onUnprime(msg, sender) {
+  enqueueSession('unprime', async () => {
+    if (!primed || primed.tabId !== sender.tab?.id) return;
+    primed.releasedAt = Date.now();
+    armPrimeTimer(primed, PRIME_RELEASE_GRACE_MS);
+  });
+}
+
+function armPrimeTimer(p, ms) {
+  clearTimeout(p.timer);
+  p.timer = setTimeout(() => enqueueSession('prime:expire', async () => dropPrime(p, 'expired')), ms);
+}
+
+/** 先読みをこの回のものとして引き取る */
+function takePrime() {
+  const p = primed;
+  primed = null;
+  clearTimeout(p.timer);
+  p.adopted = true;
+  return p;
+}
+
+function dropPrime(p, reason) {
+  if (primed !== p) return;
+  primed = null;
+  clearTimeout(p.timer);
+  blog('prime: 片付けた', { reason });
+  closeOverlayIn(p.tabId, p.nonce);
+}
+
 /** 先読みした一覧を見せる。見せられなければ false（呼び出し側が普通に開き直す） */
 async function revealOverlay(tabId, launch) {
+  // overlay.js（ページに差し込み済み）に直接頼む。executeScript より往復が軽い
   try {
-    const [res] = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (n) => globalThis.__tabSwitcherOverlay?.reveal?.(n) ?? false,
-      args: [launch.nonce],
-    });
-    if (res?.result !== true) return false;
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'overlay:reveal', nonce: launch.nonce }, { frameId: 0 });
+    if (res?.ok !== true) return false;
   } catch {
     return false;
   }
@@ -824,6 +947,10 @@ function onKeywatchMessage(msg, sender) {
 /** UI が閉じた（overlay の content script または UI 自身から） */
 function onSwitcherClosed(msg) {
   enqueueSession('closed', async () => {
+    if (primed && primed.nonce === msg.nonce) {
+      primed = null; // ページが読み込み直された・裏に回ったなどで、先読みした一覧が消えた
+      blog('prime: 先読みした一覧が閉じた');
+    }
     const launch = await getLaunch();
     if (launch && launch.nonce === msg.nonce && launch.phase !== 'ended') {
       blog('closed: UI が閉じた', { phase: launch.phase });
@@ -841,11 +968,20 @@ function onSwitcherClosed(msg) {
 
 function getSwitcherData(msg, sender) {
   return enqueueSession('getSwitcherData', async () => {
-    const launch = await getLaunch();
-    // 合言葉が一致しない = この拡張が開いた UI ではない（ページが iframe を勝手に埋め込んだ等）
-    if (!launch || !msg.nonce || msg.nonce !== launch.nonce) return { error: '無効な呼び出しです' };
-    if (launch.mode === 'overlay' && sender.tab?.id !== launch.tabId) return { error: '無効な呼び出しです' };
-    await setLaunch({ ...launch, consumed: true });
+    let launch = await getLaunch();
+    if (!launch || !msg.nonce || msg.nonce !== launch.nonce) {
+      // 修飾キーを押した時点で先読みした一覧（まだショートカットは来ていない）
+      if (!primed || !msg.nonce || msg.nonce !== primed.nonce || sender.tab?.id !== primed.tabId) {
+        // 合言葉が一致しない = この拡張が開いた UI ではない（ページが iframe を勝手に埋め込んだ等）
+        return { error: '無効な呼び出しです' };
+      }
+      primed.consumed = true;
+      const tab = await chrome.tabs.get(primed.tabId).catch(() => null);
+      launch = { ...newLaunch({ nonce: primed.nonce, tabId: primed.tabId, windowId: tab?.windowId, mode: 'overlay', now: Date.now() }) };
+    } else {
+      if (launch.mode === 'overlay' && sender.tab?.id !== launch.tabId) return { error: '無効な呼び出しです' };
+      await setLaunch({ ...launch, consumed: true });
+    }
 
     const settings = await loadSettings();
     const ordered = await orderedTabsFor(launch);
@@ -958,7 +1094,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.settings) ensureAlarm();
+  if (area === 'local' && changes.settings) {
+    settingsCache = sanitizeSettings(changes.settings.newValue);
+    ensureAlarm();
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -977,6 +1116,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       (e) => sendResponse({ error: String(e?.message || e) }),
     );
     return true;
+  }
+  if (msg?.type === 'debug:flush' && sender.id === chrome.runtime.id) {
+    flushLog().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (msg?.type === 'kw:prime' && sender.id === chrome.runtime.id && sender.tab) {
+    onPrime(msg, sender);
+    return false;
+  }
+  if (msg?.type === 'kw:unprime' && sender.id === chrome.runtime.id && sender.tab) {
+    onUnprime(msg, sender);
+    return false;
   }
   if (msg?.type === 'kw:note' && sender.id === chrome.runtime.id) {
     const tr = msg.transition;
