@@ -2,7 +2,7 @@
 <html lang="ja">
   <head>
     <meta charset="utf-8" />
-    <title>タブ切り替え（試作）の設定</title>
+    <title>タブ切り替えの設定</title>
     <style>
       :root { color-scheme: light dark; }
       body { font: 14px/1.6 -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif; max-width: 640px; margin: 32px auto; padding: 0 16px; }
@@ -14,19 +14,13 @@
     </style>
   </head>
   <body>
-    <h1>タブ切り替え（試作）の設定</h1>
+    <h1>タブ切り替えの設定</h1>
 
     <fieldset>
       <legend>操作</legend>
+      <label><input type="checkbox" id="nativePanel" /> macOS の透明パネルを使う（補助アプリが必要）</label>
       <label><input type="checkbox" id="confirmOnRelease" /> 修飾キー（Ctrl / Option / Cmd）を離したら、選択中のタブに切り替える</label>
       <label>ショートカットを押してから一覧を出すまで <input type="number" id="showDelayMs" min="0" max="3000" step="10" /> ミリ秒（それより前に離したら一覧を出さずに直前のタブへ。0 で遅延なし。既定 100 は AltTab と同じ）</label>
-      <label>
-        対象のタブ
-        <select id="scope">
-          <option value="all">すべてのウィンドウ</option>
-          <option value="currentWindow">いまのウィンドウだけ</option>
-        </select>
-      </label>
     </fieldset>
 
     <fieldset>

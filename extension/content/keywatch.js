@@ -45,15 +45,19 @@
   const TRANSITION_MAX = 32;
   let armed = null; // 合言葉
   let armedAt = 0;
+  let fromCtrl = false;
   /** 見張りを始めた・止めた時刻。この後 NOTE_WINDOW_MS の間は、修飾キーの変化を逐一 SW に知らせる */
   let lastArmActivity = 0;
   const NOTE_WINDOW_MS = 1500;
   /** 修飾キーが最後に押された時刻。blur で held と記録を消しても残す（「離した」を送るかの判断に使う） */
   let lastDownAt = 0;
+  let lastLeftCtrlReleaseAt = 0;
   /** この押下で kw:prime を送った（離した・ほかのキーを押したら kw:unprime で取り消す） */
   let primeSent = false;
 
-  const anyHeld = (e) => e.ctrlKey || e.altKey || e.metaKey;
+  const watchingCtrl = () => Boolean(armed && fromCtrl);
+  const watchModifier = (key) => watchingCtrl() ? key === 'Control' : MODIFIERS.has(key);
+  const anyHeld = (e) => e.ctrlKey || (!watchingCtrl() && (e.altKey || e.metaKey));
   const keyInfo = (e) => ({ key: e.key, alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, top: isTop });
 
   function send(type, data = {}) {
@@ -109,7 +113,10 @@
   }
 
   function onKeyDown(e) {
-    setHeld(anyHeld(e) || MODIFIERS.has(e.key), MODIFIERS.has(e.key) && !e.repeat);
+    // Ctrl の回では解放通知（Cmd+Shift+9）で押下状態を作り直さない。
+    if (watchingCtrl() && MODIFIERS.has(e.key) && !watchModifier(e.key)) return;
+    const modifier = watchModifier(e.key);
+    setHeld(anyHeld(e) || modifier, modifier && !e.repeat);
     if (!armed) {
       if (PRIME_KEYS.has(e.key) && !e.repeat && !primeSent) {
         // ⌃ / ⌥ を押した → ショートカット（⌃Q など）が来るかもしれないので、SW に一覧を先読みさせる
@@ -122,10 +129,10 @@
       return;
     }
     dlog('keydown', keyInfo(e));
-    if (MODIFIERS.has(e.key)) {
+    if (modifier) {
       send('kw:modDown');
     } else if (e.key === 'Shift') {
-      send('kw:shiftDown', { repeat: e.repeat });
+      if (!watchingCtrl() || e.ctrlKey) send('kw:shiftDown', { repeat: e.repeat, modifierHeld: e.ctrlKey || e.altKey });
     } else if (e.key === 'Tab') {
       stop(e);
       send('kw:tab', { delta: e.shiftKey ? -1 : 1 });
@@ -139,20 +146,24 @@
   }
 
   function onKeyUp(e) {
+    if (watchingCtrl() && MODIFIERS.has(e.key) && !watchModifier(e.key)) return;
     // keyup では離したキー自身のフラグはもう落ちている
     setHeld(anyHeld(e));
+    if (e.key === 'Control' && e.code === 'ControlLeft' && !held) lastLeftCtrlReleaseAt = Date.now();
     if (!held) unprime('released');
     if (!armed) return;
     dlog('keyup', keyInfo(e));
     if (e.key === 'Shift') send('kw:shiftUp');
-    else if (MODIFIERS.has(e.key) && !held) {
+    else if (watchModifier(e.key) && !held) {
       // Karabiner の付け替えなどで一瞬だけ離れたように見える場合があるので、
       // GLITCH_MS（lib/keystate.js と同じ値）待ってもまだ離されていれば知らせる
       // 待っている間に一覧 UI がフォーカスを取ると blur で held が消える（null になる）ので、
       // held ではなく「離した後に押し直されたか」で判断する（held で見ると「離した」を送り損ね、一覧が残る）
       const releasedAt = Date.now();
       const pressedAtRelease = lastDownAt; // どの押下の「離した」か（0 = 押し始めを見ていない）
+      const nonce = armed;
       setTimeout(() => {
+        if (armed !== nonce) return;
         if (lastDownAt <= releasedAt) send('kw:release', { releasedAt, pressedAt: pressedAtRelease });
         else dlog('release: 一瞬で押し直されたので送らない');
       }, GLITCH_MS);
@@ -160,8 +171,15 @@
   }
 
   function onMessage(msg, _sender, sendResponse) {
+    if (msg?.type === 'kw:ctrlRelease' && msg.nonce === armed && fromCtrl && document.hasFocus()) {
+      if (held === false && lastDownAt <= lastLeftCtrlReleaseAt) {
+        sendResponse({ releasedAt: lastLeftCtrlReleaseAt });
+      }
+      return false;
+    }
     if (msg?.type === 'kw:arm') {
       armed = msg.nonce;
+      fromCtrl = Boolean(msg.fromCtrl);
       armedAt = Date.now();
       lastArmActivity = armedAt;
       const focused = document.hasFocus();
@@ -194,6 +212,7 @@
   window.addEventListener('blur', () => {
     unprime('blur');
     held = null;
+    lastLeftCtrlReleaseAt = 0;
     transitions = [];
   });
   document.addEventListener('visibilitychange', () => {

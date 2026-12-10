@@ -1,0 +1,24 @@
+{
+  "title": "Brave タブ切り替えの Ctrl 通知",
+  "rules": [
+    {
+      "description": "Brave の中だけ左 Ctrl の押下を Cmd+Shift+8、解放を Cmd+Shift+9 で通知する",
+      "manipulators": [
+        {
+          "type": "basic",
+          "from": { "key_code": "left_control", "modifiers": { "optional": ["any"] } },
+          "to": [
+            { "key_code": "8", "modifiers": ["left_command", "left_shift"] },
+            { "key_code": "left_control" }
+          ],
+          "to_after_key_up": [
+            { "key_code": "9", "modifiers": ["left_command", "left_shift"] }
+          ],
+          "conditions": [
+            { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.brave\\.Browser(\\.beta|\\.nightly)?$"] }
+          ]
+        }
+      ]
+    }
+  ]
+}

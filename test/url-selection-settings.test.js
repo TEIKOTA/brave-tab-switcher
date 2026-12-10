@@ -103,9 +103,9 @@ test('isDuplicateCycle: 別経路から短時間に来た同じ打鍵だけ重�
 
 test('sanitizeSettings: 既定値の補完と範囲の丸め', () => {
   assert.deepEqual(sanitizeSettings(undefined), { ...DEFAULT_SETTINGS });
-  const s = sanitizeSettings({ confirmOnRelease: false, scope: 'bogus', maxThumbnails: '99999', maxThumbnailMB: 'x', thumbnailWidth: 10 });
+  const s = sanitizeSettings({ confirmOnRelease: false, scope: 'all', maxThumbnails: '99999', maxThumbnailMB: 'x', thumbnailWidth: 10 });
   assert.equal(s.confirmOnRelease, false);
-  assert.equal(s.scope, 'all');
+  assert.equal(Object.hasOwn(s, 'scope'), false, '以前の全ウィンドウ設定は引き継がない');
   assert.equal(s.maxThumbnails, 5000);
   assert.equal(s.maxThumbnailMB, DEFAULT_SETTINGS.maxThumbnailMB);
   assert.equal(s.thumbnailWidth, 160);

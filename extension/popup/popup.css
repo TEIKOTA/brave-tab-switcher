@@ -65,7 +65,7 @@ body.ready {
 }
 /* 中身がパネルより低いときは上下の中央に置く（別ウィンドウで開いたとき） */
 body.window-mode #grid {
-  align-content: center;
+  align-content: safe center;
 }
 
 .card {

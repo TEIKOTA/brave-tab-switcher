@@ -10,8 +10,8 @@ const status = (msg) => {
 
 async function init() {
   const s = await loadSettings();
+  $('nativePanel').checked = s.nativePanel;
   $('confirmOnRelease').checked = s.confirmOnRelease;
-  $('scope').value = s.scope;
   $('showDelayMs').value = s.showDelayMs;
   $('maxThumbnails').value = s.maxThumbnails;
   $('maxThumbnailMB').value = s.maxThumbnailMB;
@@ -29,8 +29,8 @@ async function init() {
 
 $('save').addEventListener('click', async () => {
   const s = await saveSettings({
+    nativePanel: $('nativePanel').checked,
     confirmOnRelease: $('confirmOnRelease').checked,
-    scope: $('scope').value,
     showDelayMs: $('showDelayMs').value,
     maxThumbnails: $('maxThumbnails').value,
     maxThumbnailMB: $('maxThumbnailMB').value,
@@ -49,6 +49,7 @@ $('save').addEventListener('click', async () => {
 
 $('clear').addEventListener('click', async () => {
   await clearThumbs();
+  await chrome.runtime.sendMessage({ type: 'native:clearPreviews' });
   status('サムネイルを削除しました');
 });
 

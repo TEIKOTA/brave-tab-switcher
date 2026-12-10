@@ -76,7 +76,7 @@
       // content/overlay.js の shadow DOM の中身（make.mjs が埋め込む）
       const SHADOW = /*SHADOW*/;
       const host = document.createElement('tab-switcher-overlay');
-      host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:block';
+      host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:grid;grid-template:minmax(0,1fr) / minmax(0,1fr);place-items:center';
       const root = host.attachShadow({ mode: 'open' });
       root.innerHTML = SHADOW;
       const iframe = root.querySelector('iframe');

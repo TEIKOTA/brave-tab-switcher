@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "Tab Switcher Preview（試作）",
-  "version": "0.3.1",
+  "name": "Tab Switcher Preview",
+  "version": "0.4.0",
   "description": "最近使った順のタブをサムネイル付きで画面中央に一覧し、AltTab のように切り替える",
   "minimum_chrome_version": "127",
   "permissions": [
     "tabs",
     "storage",
+    "nativeMessaging",
     "favicon",
     "scripting",
     "activeTab",
@@ -33,7 +34,7 @@
     }
   ],
   "action": {
-    "default_title": "タブ切り替え（⌥Q）"
+    "default_title": "タブ切り替え"
   },
   "options_ui": {
     "page": "options/options.html",
@@ -51,17 +52,9 @@
   ],
   "commands": {
     "open-switcher": {
-      "suggested_key": {
-        "default": "Alt+Q",
-        "mac": "Alt+Q"
-      },
       "description": "タブ切り替えを開く／次のタブへ（押したまま Shift 単独で前へ）"
     },
     "open-switcher-reverse": {
-      "suggested_key": {
-        "default": "Alt+Shift+Q",
-        "mac": "Alt+Shift+Q"
-      },
       "description": "タブ切り替えを開く／前のタブへ（補助）"
     },
     "open-switcher-ctrl": {
@@ -75,6 +68,18 @@
         "mac": "MacCtrl+Shift+Q"
       },
       "description": "［Karabiner 用］タブ切り替えを開く／前のタブへ（⌃⇧Q）"
+    },
+    "ctrl-signal-down": {
+      "suggested_key": {
+        "mac": "Command+Shift+8"
+      },
+      "description": "［Karabiner 用］Ctrl 押下の通知"
+    },
+    "ctrl-signal-up": {
+      "suggested_key": {
+        "mac": "Command+Shift+9"
+      },
+      "description": "［Karabiner 用］Ctrl 解放の通知"
     }
   }
 }

@@ -50,11 +50,24 @@
       'padding: 0 !important',
       'border: 0 !important',
       'background: transparent !important',
+      'user-select: none !important', // ページを全選択しても iframe に選択色を重ねない
       `z-index: ${Z_MAX} !important`,
-      'display: block !important',
+      'display: grid !important',
+      'grid-template: minmax(0, 1fr) / minmax(0, 1fr) !important',
+      'place-items: center !important',
       `visibility: ${visible ? 'visible' : 'hidden'} !important`,
       `pointer-events: ${visible ? 'auto' : 'none'} !important`,
     ].join(';');
+  }
+
+  // ピンチ拡大中は、レイアウト全体より実際に見える範囲が小さく、原点も移動する。
+  function fitToVisualViewport() {
+    const viewport = window.visualViewport;
+    if (!host || !viewport) return;
+    const shifted = viewport.scale !== 1 || viewport.offsetLeft !== 0 || viewport.offsetTop !== 0;
+    host.style.setProperty('inset', shifted ? `${viewport.offsetTop}px auto auto ${viewport.offsetLeft}px` : '0', 'important');
+    host.style.setProperty('width', shifted ? `${viewport.width}px` : '100vw', 'important');
+    host.style.setProperty('height', shifted ? `${viewport.height}px` : '100vh', 'important');
   }
 
   /** 先読みした一覧を見せる */
@@ -64,6 +77,7 @@
       revealed = true;
       host.setAttribute('style', hostStyle(true));
       showOnTop();
+      fitToVisualViewport();
       dlog('reveal');
     }
     return true;
@@ -137,13 +151,13 @@
     root.innerHTML = `
       <style>
         /* ページは暗くしない（AltTab と同じ）。背景のクリックで閉じるためだけに全面を覆う */
-        .backdrop { position: fixed; inset: 0; background: transparent; }
+        .backdrop { position: absolute; inset: 0; background: transparent; }
         /* 最初は最大の大きさで差し込み、一覧が中身に合わせて縮めてくる（overlay:resize）。
            縮めるまでは透明なので見えない。後ろのページをぼかして、半透明のパネルにする */
         iframe {
-          position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
-          width: min(1400px, 94vw); height: min(860px, 88vh);
-          max-width: 94vw; max-height: 88vh;
+          position: relative;
+          width: min(1400px, 94%); height: min(860px, 88%);
+          max-width: 94%; max-height: 88%;
           border: 0; border-radius: 16px; background: transparent;
           color-scheme: light dark;
         }
@@ -164,6 +178,9 @@
 
     (document.body || document.documentElement).appendChild(host);
     if (!hidden) showOnTop();
+    fitToVisualViewport();
+    window.visualViewport?.addEventListener('resize', fitToVisualViewport);
+    window.visualViewport?.addEventListener('scroll', fitToVisualViewport);
 
     document.addEventListener('visibilitychange', onVisibility);
     return true;
@@ -173,6 +190,8 @@
     if (!host) return;
     dlog('close', { reason });
     document.removeEventListener('visibilitychange', onVisibility);
+    window.visualViewport?.removeEventListener('resize', fitToVisualViewport);
+    window.visualViewport?.removeEventListener('scroll', fitToVisualViewport);
     host.remove();
     host = null;
     iframe = null;
