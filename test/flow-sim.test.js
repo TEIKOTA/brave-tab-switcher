@@ -604,6 +604,38 @@ test('遅延中に Esc で取り消す → 先読みした一覧が見えない�
   }
 });
 
+test('Ctrl 解放通知の Shift で、内部ページへの短押しが逆送りにならない', async () => {
+  await withSim({ tabs: [{ url: A }, { url: NEWTAB }, { url: B }], settings: { showDelayMs: 120 } }, async (sim) => {
+    // Karabiner は Ctrl 解放の直後に Cmd+Shift+9 を送る。ブラウザが 9 を受けても、
+    // Shift / Meta の単独イベントは一覧の表示前にページへ届き得る。
+    await sim.keys('+Control', 25, '+q', 15, '-q', 20, '-Control', 5, '+Shift', 5, '+Meta', 30, '-Shift', '-Meta', 250);
+    assert.deepEqual(sim.uiShows, []);
+    assert.equal(sim.activeTabId(), 2);
+  });
+});
+
+test('他のウィンドウにタブがあっても、一覧と短押しは元のウィンドウ内だけ', async () => {
+  await withSim({ settings: { showDelayMs: 100, scope: 'all' } }, async (sim) => {
+    // 先頭タブだけ元のウィンドウに残し、ほかのタブを別ウィンドウに移す。
+    sim.windows.push({ ...sim.windows[0], id: 2, focused: false });
+    sim.tabs.get(2).windowId = 2;
+    sim.tabs.get(3).windowId = 2;
+    sim.tabs.get(2).active = true;
+
+    await sim.keys('+Control', 10, '+Shift', '+q', 15, '-q', '-Shift', '-Control', 300);
+    assert.equal(sim.tabs.get(1).active, true);
+    assert.equal(sim.tabs.get(2).active, true);
+    assert.deepEqual(sim.uiShows, []);
+
+    await sim.keys('+Control', 10, '+Shift', '+q', 15, '-q', '-Shift', 350);
+    assert.deepEqual(sim.ui?.items.map((tab) => tab.id), [1]);
+    sim.up('Control');
+    await sim.run(300);
+    assert.equal(sim.tabs.get(1).active, true);
+    assert.equal(sim.windows.find((win) => win.focused)?.id, 1);
+  });
+});
+
 test('タブが 1 つだけ: 素早く押しても切り替え先が無く、先読みした一覧も残らない', async () => {
   await withDefault({ tabs: [{ url: A }] }, async (sim) => {
     await sim.tap({ hold: 50 });

@@ -8,6 +8,7 @@ import { isCapturableUrl, isInjectableUrl, stripHash } from './lib/url.js';
 import { fitSize, planEviction } from './lib/thumbs.js';
 import { shouldCapture, isAutomatic, consumeBudget, pickPeriodicTargets } from './lib/refresh.js';
 import { centerRect } from './lib/geometry.js';
+import { createNativePanel } from './lib/native-panel.js';
 import { newLaunch, reducePending, foldIntoLaunch, quickSwitchIndex, isLive } from './lib/session.js';
 import {
   decideOnArm,
@@ -34,6 +35,8 @@ const CAPTURE_DELAY_ON_COMPLETE_MS = 500;
 const CAPTURE_DELAY_ON_CHANGE_MS = 1500;
 /** 遅延が過ぎて一覧を出す直前に、ページの見張りへ問い合わせて待つ上限 */
 const QUERY_KEYWATCH_TIMEOUT_MS = 120;
+const CTRL_RELEASE_CHECK_MS = 20;
+const CTRL_RELEASE_MATCH_MS = 80;
 /** content script の差し込みに待つ上限。過ぎたら中央の別ウィンドウで開く */
 const OVERLAY_INJECT_TIMEOUT_MS = 500;
 /** オーバーレイ表示中はそのタブを撮らない（写り込み防止）。閉じた通知が来なかった場合の保険の期限 */
@@ -119,12 +122,19 @@ function withState(fn) {
 }
 
 /** ブラウザ起動ごとに変わる ID（storage.session は再起動と拡張の再読み込みで消える） */
-async function getSessionId() {
-  const { sessionId } = await chrome.storage.session.get('sessionId');
-  if (sessionId) return sessionId;
-  const id = crypto.randomUUID();
-  await chrome.storage.session.set({ sessionId: id });
-  return id;
+let sessionIdPromise;
+function getSessionId() {
+  sessionIdPromise ??= (async () => {
+    const { sessionId } = await chrome.storage.session.get('sessionId');
+    if (sessionId) return sessionId;
+    const id = crypto.randomUUID();
+    await chrome.storage.session.set({ sessionId: id });
+    return id;
+  })().catch((error) => {
+    sessionIdPromise = null;
+    throw error;
+  });
+  return sessionIdPromise;
 }
 
 // ---------------------------------------------------------------------------
@@ -219,10 +229,11 @@ async function captureNow(windowId, tabId, { reason, noWait = false, job } = {})
   const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.72 });
 
   const sessionId = await getSessionId();
+  const tabKey = `${sessionId}:${tabId}`;
   await putThumb({
     key,
     url: tab.url,
-    tabKey: `${sessionId}:${tabId}`,
+    tabKey,
     blob,
     size: blob.size,
     width,
@@ -236,6 +247,12 @@ async function captureNow(windowId, tabId, { reason, noWait = false, job } = {})
     maxBytes: settings.maxThumbnailMB * 1024 * 1024,
   });
   await deleteKeys(victims);
+  const evicted = new Set(victims);
+  nativePanel.invalidatePreviews((entry) =>
+    entry.urlKey === key || entry.recordKey === key || evicted.has(entry.recordKey) ||
+    (entry.tabKey === tabKey && (!entry.key || entry.stale)),
+  );
+  scheduleNativeWarm();
 }
 
 // --- 定期更新（chrome.alarms） ------------------------------------------------
@@ -277,6 +294,38 @@ async function refreshVisibleTabs() {
 
 let sessionChain = Promise.resolve();
 let delayTimer = null;
+let ctrlSignal = null;
+let nativeWarmTimer = null;
+const nativePanel = createNativePanel({
+  log: blog,
+  finish: (launch, tab) => enqueueSession('native-panel: finish', async () => {
+    const current = await getLaunch();
+    if (current?.nonce !== launch.nonce || current.phase !== 'showing') return;
+    const ended = setLaunch({ ...current, phase: 'ended' });
+    const switching = tab && tab.id !== launch.tabId
+      ? switchTo(tab.id, launch.windowId, { focusWindow: false })
+      : null;
+    disarm(current);
+    await Promise.all([ended, switching]);
+  }),
+});
+
+function scheduleNativeWarm() {
+  clearTimeout(nativeWarmTimer);
+  nativeWarmTimer = setTimeout(async () => {
+    try {
+      if (!(await loadSettings()).nativePanel) return;
+      const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+      if (!win?.focused) return;
+      await withState((l) => l);
+      const tabs = (await chrome.tabs.query({ windowId: win.id })).filter((t) => !isSwitcherUrl(t.url));
+      const active = tabs.find((t) => t.active);
+      if (active) await nativePanel.warm(mru.orderTabs(list, tabs, active.id), getSessionId);
+    } catch (error) {
+      blog('native: サムネイルの先読みに失敗', { error: String(error) });
+    }
+  }, 100);
+}
 
 function enqueueSession(label, fn) {
   const p = sessionChain.then(fn);
@@ -379,22 +428,25 @@ const fmtTransitions = (list, base) => (list || []).map((tr) => `${tr.down ? 'do
  * @param commandAt ショートカットを受けた時刻。ページ側の修飾キーの記録と突き合わせて
  *                  「その回の押下がもう離されたか」を判断するのに使う（chain で待たされる前に測る）
  */
-function requestOpen(reverse, invokedTab, commandAt = Date.now(), { fromButton = false } = {}) {
+function requestOpen(reverse, invokedTab, commandAt = Date.now(), { fromButton = false, fromCtrl = false } = {}) {
   queuedCommands++;
   enqueueSession('command', () => {
     queuedCommands--;
-    return handleCommand(reverse, invokedTab, commandAt, fromButton);
+    return handleCommand(reverse, invokedTab, commandAt, fromButton, fromCtrl);
   });
 }
 
-async function handleCommand(reverse, invokedTab, commandAt, fromButton) {
+async function handleCommand(reverse, invokedTab, commandAt, fromButton, fromCtrl) {
   const delta = reverse ? -1 : 1;
   const current = await getLaunch();
-  if (isLive(current, Date.now())) {
+  const windowId = invokedTab?.windowId;
+  const ownPopup = current?.mode === 'window' && isSwitcherUrl(invokedTab?.url) &&
+    invokedTab.url.endsWith(`#${current.nonce}`);
+  if (isLive(current, Date.now()) && (windowId == null || windowId === current.windowId || ownPopup)) {
     if (current.phase === 'pending' && current.commandAt != null && !fromButton) {
       // 遅延中に次のショートカットが来た。押したまま 2 回押したのか、離して押し直したのかを記録で確かめる。
       // ページの処理が遅いと「離した」の知らせより次のショートカットが先に届くため、知らせを待たずに見る
-      const kw = withKeyLog(await queryKeywatch(current.tabId, current.nonce, current.commandAt));
+      const kw = withKeyLog(await queryKeywatch(current.tabId, current.nonce, current.commandAt, current.fromCtrl));
       const earlier = earlierReleasedPress(kw, current);
       if (earlier != null || releasedForPress(kw, current)) {
         blog('command: 前の回はもう離されていた → 前の回は一覧なしで切り替え、新しい回として扱う', {
@@ -411,7 +463,7 @@ async function handleCommand(reverse, invokedTab, commandAt, fromButton) {
         }
         settleClaim(prev);
         await dispatch(prev, { type: 'release' });
-        await startLaunch(reverse, invokedTab, commandAt, fromButton);
+        await startLaunch(reverse, invokedTab, commandAt, fromButton, fromCtrl);
         return;
       }
     }
@@ -419,7 +471,7 @@ async function handleCommand(reverse, invokedTab, commandAt, fromButton) {
     if (await dispatch(current, { type: 'command', delta })) return;
     blog('command: UI が応答しないので新しく開く');
   }
-  await startLaunch(reverse, invokedTab, commandAt, fromButton);
+  await startLaunch(reverse, invokedTab, commandAt, fromButton, fromCtrl);
 }
 
 /**
@@ -456,6 +508,7 @@ async function dispatch(launch, ev) {
 
 /** 表示中の UI にイベントを渡す。UI がまだ初期データを受け取っていなければ launch に溜める */
 async function forwardToUi(launch, ev) {
+  if (launch.nativePanel) return nativePanel.handle(launch.nonce, ev);
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const res = await chrome.runtime.sendMessage({ type: 'ui:key', nonce: launch.nonce, ev });
@@ -480,7 +533,7 @@ async function forwardToUi(launch, ev) {
   return false;
 }
 
-async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
+async function startLaunch(reverse, invokedTab, commandAt, fromButton, fromCtrl) {
   clearTimeout(delayTimer);
   settleClaim(await getLaunch());
   // ショートカットが渡してくるタブは押した瞬間のもの。高速に繰り返すと、前の回の切り替えが
@@ -501,6 +554,7 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
     blog('open: ショートカットのタブと今の表示中タブが違う（前の回の切り替え直後）', { invoked: invokedTab.id, active: tab.id });
   }
   const settings = await loadSettings();
+  const nativeReady = settings.nativePanel ? nativePanel.prepare() : Promise.resolve(false);
   const injectable = isInjectableUrl(tab.url);
   // 修飾キーを押した時点で先読みしておいた一覧があれば、それをこの回の一覧として使う
   const adopted = injectable && primed?.tabId === tab.id ? takePrime() : null;
@@ -513,14 +567,21 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
     mode: injectable ? 'overlay' : 'window',
     now: Date.now(),
   });
-  launch = { ...launch, commandAt, prewarm: Boolean(adopted), consumed: Boolean(adopted?.consumed) };
+  launch = { ...launch, commandAt, fromCtrl, prewarm: Boolean(adopted), consumed: Boolean(adopted?.consumed) };
   if (adopted) prewarms.set(launch.nonce, adopted.ready);
   await setLaunch(launch);
 
   // ページ側の見張りを最初に始める（撮影などで遅れるほど、高速な繰り返しで取り違えやすくなるため）。
   // 返事に入っている修飾キーの記録とショートカットの時刻から、この回の押下がもう離されたかを決める
-  const reply = injectable ? await armKeywatch(tab.id, launch.nonce, commandAt) : null;
+  const reply = injectable ? await armKeywatch(tab.id, launch.nonce, commandAt, fromCtrl) : null;
   const kw = reply && withKeyLog(reply);
+  const ctrlSignalAt =
+    fromCtrl && ctrlSignal?.windowId === tab.windowId &&
+    ctrlSignal.at <= commandAt && commandAt - ctrlSignal.at < 30_000
+      ? ctrlSignal.at
+      : null;
+  // ページ側で押下を見張れる場合は、パネルを出すタイミングに DOM の記録を優先する。
+  const signalledAt = !kw || kw.focused === false ? ctrlSignalAt : null;
   // この回の押し始め。起動待ちで遅れて届いたなら、まだどの回にも割り当てていない最初の押下
   const woken = commandAt - BOOT_AT < WOKEN_WINDOW_MS;
   const downAt = kw
@@ -534,10 +595,11 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
     : null;
   const claimedBefore = claimedDownAt;
   claim(downAt);
-  launch = { ...launch, downAt, woken, claimedBefore };
+  launch = { ...launch, downAt, woken, claimedBefore, signalledAt, ctrlSignalAt };
   await setLaunch(launch);
   // ツールバーのボタンは修飾キーを使わないので、常にすぐ一覧を出す
-  const decision = fromButton ? 'show' : decideOnArm(kw, commandAt, settings, { downAt, claimedBefore });
+  const observedKeys = signalledAt != null ? { focused: true, held: true, transitions: [] } : kw;
+  const decision = fromButton ? 'show' : decideOnArm(observedKeys, commandAt, settings, { downAt, claimedBefore });
   blog('open: 開始', {
     url: tab.url,
     mode: launch.mode,
@@ -576,14 +638,15 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
     // 押した時刻は、その押下でページが実際に受けた ⌃ / ⌥ の keydown（先読みの知らせ）だけを信じる。
     // 記録から推測した押し始め（downAt）は古い押下のことがあり、それで測ると一覧が早く出すぎるため。
     // 使えなければショートカットの時刻から測る（出るのが遅くなる側に倒す）
-    const pressAt =
+    const primedAt =
       adopted && adopted.releasedAt == null && Number.isFinite(adopted.downAt) && adopted.downAt <= commandAt
         ? adopted.downAt
-        : commandAt;
+        : null;
+    const pressAt = signalledAt ?? primedAt ?? commandAt;
     const remaining = settings.showDelayMs - (Date.now() - pressAt);
     // 遅延の間に一覧を見えない状態で読み込んでおく（先読み）。時間が来たら見せるだけにして、
     // 押してから表示までの待ちを遅延の分だけにする。素早く離したら見えないまま片付ける
-    launch = { ...launch, delayMs: settings.showDelayMs, prewarm: launch.mode === 'overlay' };
+    launch = { ...launch, delayMs: settings.showDelayMs, prewarm: launch.mode === 'overlay' && !(await nativeReady) };
     await setLaunch(launch);
     const nonce = launch.nonce;
     if (launch.prewarm && !adopted) prewarmOverlay(tab, nonce);
@@ -603,9 +666,13 @@ async function startLaunch(reverse, invokedTab, commandAt, fromButton = false) {
 async function onDelayTimer(nonce) {
   const launch = await getLaunch();
   if (!launch || launch.nonce !== nonce || launch.phase !== 'pending') return;
+  if (launch.signalledAt != null) {
+    await dispatch(launch, { type: 'timer' });
+    return;
+  }
   // 念のため、出す直前にページの記録をもう一度見る。「離した」の知らせが何かの理由で
   // 届かなかった（取りこぼした）だけなら、一覧を出さずに切り替える
-  const reply = launch.mode === 'overlay' ? await queryKeywatch(launch.tabId, nonce, launch.commandAt) : null;
+  const reply = launch.mode === 'overlay' ? await queryKeywatch(launch.tabId, nonce, launch.commandAt, launch.fromCtrl) : null;
   const kw = withKeyLog(reply);
   // この回の押下を一度も見ないまま 0.8 秒たち、いま修飾キーが離れている → 押下の割り当てがずれていた
   // （ショートカットの通知が押下の間隔より遅れた）か、見えないうちに押して離した。どちらも一覧は要らない
@@ -622,10 +689,10 @@ async function onDelayTimer(nonce) {
 }
 
 /** 常駐している見張りに今の記録を問い合わせる（差し込みはしない。UI を出すのを遅らせないよう短く待つ） */
-async function queryKeywatch(tabId, nonce, commandAt) {
+async function queryKeywatch(tabId, nonce, commandAt, fromCtrl) {
   try {
     const res = await Promise.race([
-      chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce, commandAt }),
+      chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce, commandAt, fromCtrl }),
       sleep(QUERY_KEYWATCH_TIMEOUT_MS).then(() => null),
     ]);
     return res?.present ? res : null;
@@ -643,6 +710,7 @@ async function runEffects(launch, effects) {
 }
 
 function disarm(launch) {
+  nativePanel.hide(launch.nonce);
   clearTimeout(delayTimer);
   captureJobs.delete(launch.nonce);
   chrome.tabs.sendMessage(launch.tabId, { type: 'kw:disarm', nonce: launch.nonce }).catch(() => {});
@@ -719,6 +787,10 @@ function onPrime(msg, sender) {
     };
     primed = p;
     armPrimeTimer(p, PRIME_MAX_MS);
+    if ((await loadSettings()).nativePanel && await nativePanel.prepare()) {
+      p.ready = Promise.resolve(false);
+      return;
+    }
     p.ready = openOverlay(tab, p.nonce, { hidden: true }).then(async (ok) => {
       // 差し込み終わる前に片付けた・引き取った回がもう終わっていたなら外す（見えない一覧を残さない）
       const cur = await getLaunch();
@@ -778,15 +850,16 @@ async function revealOverlay(tabId, launch) {
     released: launch.released,
     cancelled: launch.cancelled,
     confirmOnLoad: launch.confirmOnLoad,
+    fromCtrl: Boolean(launch.fromCtrl),
   };
   chrome.runtime.sendMessage({ type: 'ui:reveal', nonce: launch.nonce, state }).catch(() => {});
   return true;
 }
 
 /** ページの全フレームの keywatch に「見張り開始」を伝える。常駐していなければ差し込む */
-async function armKeywatch(tabId, nonce, commandAt) {
+async function armKeywatch(tabId, nonce, commandAt, fromCtrl) {
   const arm = () =>
-    Promise.race([chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce, commandAt }), sleep(300).then(() => null)]);
+    Promise.race([chrome.tabs.sendMessage(tabId, { type: 'kw:arm', nonce, commandAt, fromCtrl }), sleep(300).then(() => null)]);
   try {
     const res = await arm();
     if (res?.present) return res;
@@ -810,23 +883,30 @@ async function armKeywatch(tabId, nonce, commandAt) {
 
 /** UI を出さずに、直前のタブ（並べた一覧の 2 番目）へ切り替える */
 async function quickSwitch(launch) {
-  const ordered = await orderedTabsFor(launch);
+  const [ordered, win] = await Promise.all([
+    orderedTabsFor(launch),
+    chrome.windows.get(launch.windowId).catch(() => null),
+  ]);
   const index = quickSwitchIndex(ordered.length, launch.reverse, launch.extra);
   const target = ordered[index];
   blog('quickSwitch: UI を出さずに切り替え', { index, title: target?.title, sameTab: target?.id === launch.tabId });
-  if (target && target.id !== launch.tabId) await switchTo(target.id, target.windowId);
+  if (target && target.id !== launch.tabId) {
+    await switchTo(target.id, launch.windowId, { focusWindow: win?.focused !== true });
+  }
 }
 
-async function switchTo(tabId, windowId) {
+async function switchTo(tabId, windowId, { focusWindow = true } = {}) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || tab.windowId !== windowId) return;
   await chrome.tabs.update(tabId, { active: true });
-  await chrome.windows.update(windowId, { focused: true });
+  if (focusWindow) await chrome.windows.update(windowId, { focused: true });
 }
 
 /** UI を中央に出す。通常ページはオーバーレイ、だめなら元ウィンドウの中央に別ウィンドウ */
 async function showUi(launch) {
   clearTimeout(delayTimer);
   const tab = await chrome.tabs.get(launch.tabId).catch(() => null);
-  if (!tab || !tab.active) {
+  if (!tab || !tab.active || tab.windowId !== launch.windowId) {
     blog('show: 元のタブがもう表示されていないので出さない');
     await setLaunch({ ...launch, phase: 'ended' });
     disarm(launch);
@@ -838,6 +918,22 @@ async function showUi(launch) {
   const job = captureJobs.get(launch.nonce);
   if (job) job.cancelled = true;
   captureJobs.delete(launch.nonce);
+  const settings = await loadSettings();
+  if (settings.nativePanel) {
+    const [bounds, tabs] = await Promise.all([
+      chrome.windows.get(launch.windowId).catch(() => null),
+      orderedTabsFor(launch),
+    ]);
+    if (await nativePanel.show(launch, tabs, bounds, settings.confirmOnRelease, getSessionId)) {
+      const pre = prewarms.get(launch.nonce);
+      prewarms.delete(launch.nonce);
+      await setLaunch({ ...launch, nativePanel: true, consumed: true });
+      pre?.then((ok) => {
+        if (ok) closeOverlayIn(tab.id, launch.nonce);
+      });
+      return;
+    }
+  }
   if (launch.mode === 'overlay') {
     // 表示より先に「このタブは撮らない」印を付ける（自動撮影にオーバーレイが写り込まないように）
     await chrome.storage.session.set({ overlay: { tabId: tab.id, at: Date.now(), nonce: launch.nonce } });
@@ -904,10 +1000,9 @@ async function openCenteredWindow(windowId, nonce) {
 
 /** UI に並べる順のタブ（quickSwitch と UI で同じ並びを使う） */
 async function orderedTabsFor(launch) {
-  const settings = await loadSettings();
+  if (launch.windowId == null) return [];
   await withState((l) => l); // 読み込みと突き合わせを済ませる
-  const query = settings.scope === 'currentWindow' ? { windowId: launch.windowId } : { windowType: 'normal' };
-  const tabs = (await chrome.tabs.query(query)).filter((t) => !isSwitcherUrl(t.url));
+  const tabs = (await chrome.tabs.query({ windowId: launch.windowId })).filter((t) => !isSwitcherUrl(t.url));
   return mru.orderTabs(list, tabs, launch.tabId);
 }
 
@@ -923,8 +1018,9 @@ const KEYWATCH_EVENTS = {
 };
 
 function onKeywatchMessage(msg, sender) {
-  const ev = { type: KEYWATCH_EVENTS[msg.type], delta: msg.delta, repeat: msg.repeat };
+  const ev = { type: KEYWATCH_EVENTS[msg.type], delta: msg.delta, repeat: msg.repeat, modifierHeld: msg.modifierHeld };
   if (msg.type === 'kw:release' && Number.isFinite(msg.releasedAt)) {
+    ev.confirmedRelease = true; // keywatch 側で押し直しを確認済み
     const notes = [{ down: false, t: msg.releasedAt }];
     if (msg.pressedAt > 0) notes.push({ down: true, t: msg.pressedAt });
     noteTransitions(notes);
@@ -952,7 +1048,7 @@ function onSwitcherClosed(msg) {
       blog('prime: 先読みした一覧が閉じた');
     }
     const launch = await getLaunch();
-    if (launch && launch.nonce === msg.nonce && launch.phase !== 'ended') {
+    if (launch && launch.nonce === msg.nonce && launch.phase !== 'ended' && !launch.nativePanel) {
       blog('closed: UI が閉じた', { phase: launch.phase });
       await setLaunch({ ...launch, phase: 'ended' });
       disarm(launch);
@@ -1003,6 +1099,7 @@ function getSwitcherData(msg, sender) {
       released: launch.released,
       cancelled: launch.cancelled,
       confirmOnLoad: launch.confirmOnLoad,
+      fromCtrl: Boolean(launch.fromCtrl),
       hostTabId: launch.mode === 'overlay' ? launch.tabId : null,
       // pending = 先読み（まだ見せない）。UI は ui:reveal が来るまで見えないまま待つ
       phase: launch.phase,
@@ -1022,6 +1119,13 @@ function getSwitcherData(msg, sender) {
 // ---------------------------------------------------------------------------
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  scheduleNativeWarm();
+  enqueueSession('native-panel: tab activated', async () => {
+    const launch = await getLaunch();
+    if (!launch?.nativePanel || launch.phase !== 'showing' || launch.windowId !== windowId || launch.tabId === tabId) return;
+    await setLaunch({ ...launch, phase: 'ended' });
+    disarm(launch);
+  });
   withState(async (l) => {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab || isSwitcherUrl(tab.url)) return l;
@@ -1071,19 +1175,57 @@ chrome.tabs.onAttached.addListener((tabId, { newWindowId }) => {
 });
 
 chrome.windows.onFocusChanged.addListener(async (windowId) => {
+  enqueueSession('native-panel: focus', async () => {
+    const launch = await getLaunch();
+    if (!launch?.nativePanel || launch.phase !== 'showing' || launch.windowId === windowId) return;
+    await setLaunch({ ...launch, phase: 'ended' });
+    disarm(launch);
+  });
   if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+  scheduleNativeWarm();
   const tab = await activeTabOfWindow(windowId).catch(() => null);
   if (!tab || isSwitcherUrl(tab.url)) return;
   withState((l) => (l[0]?.tabId === tab.id ? l : mru.touch(l, tab, Date.now())));
   scheduleCapture(windowId, tab.id, CAPTURE_DELAY_ON_ACTIVATE_MS, 'activated');
 });
 
+// Karabiner が物理 Ctrl の押下／解放を Brave のショートカットとして通知する。
+function handleCtrlSignal(down, tab, at) {
+  enqueueSession('ctrl-signal', async () => {
+    if (down) {
+      if (tab?.windowId != null) ctrlSignal = { windowId: tab.windowId, at };
+      return;
+    }
+    const press = ctrlSignal;
+    ctrlSignal = null;
+    if (!press) return;
+    const launch = await getLaunch();
+    // 解放時のフォーカスは一覧の別ウィンドウに移っていることがある。
+    if (!isLive(launch, at) || launch.ctrlSignalAt !== press.at) return;
+    if (launch.signalledAt == null) {
+      // 通常ページでは、同じ回の左 Ctrl の keyup があり、右 Ctrl も残っていないことを確かめる。
+      if (tab?.windowId !== launch.windowId) return;
+      const released = await Promise.race([
+        chrome.tabs.sendMessage(launch.tabId, { type: 'kw:ctrlRelease', nonce: launch.nonce }).catch(() => null),
+        sleep(CTRL_RELEASE_CHECK_MS).then(() => null),
+      ]);
+      if (!(released?.releasedAt >= launch.commandAt) || Math.abs(released.releasedAt - at) > CTRL_RELEASE_MATCH_MS) return;
+    }
+    await dispatch(launch, { type: 'release', confirmedRelease: true });
+  });
+}
+
 chrome.commands.onCommand.addListener((command, tab) => {
   const commandAt = Date.now();
   blog('command', { command, tabId: tab?.id, url: tab?.url, at: commandAt });
   // -ctrl は Karabiner で Ctrl+Tab → ⌃Q に付け替えたとき用（修飾キーが Ctrl のまま変わらない）
-  if (command === 'open-switcher' || command === 'open-switcher-ctrl') requestOpen(false, tab, commandAt);
-  else if (command === 'open-switcher-reverse' || command === 'open-switcher-ctrl-reverse') requestOpen(true, tab, commandAt);
+  if (command === 'ctrl-signal-down' || command === 'ctrl-signal-up') {
+    handleCtrlSignal(command === 'ctrl-signal-down', tab, commandAt);
+  } else if (command === 'open-switcher' || command === 'open-switcher-ctrl') {
+    requestOpen(false, tab, commandAt, { fromCtrl: command === 'open-switcher-ctrl' });
+  } else if (command === 'open-switcher-reverse' || command === 'open-switcher-ctrl-reverse') {
+    requestOpen(true, tab, commandAt, { fromCtrl: command === 'open-switcher-ctrl-reverse' });
+  }
 });
 
 // ツールバーのボタンを押したときも同じく中央に開く
@@ -1096,11 +1238,18 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.settings) {
     settingsCache = sanitizeSettings(changes.settings.newValue);
+    if (settingsCache.nativePanel) scheduleNativeWarm();
+    else nativePanel.invalidatePreviews();
     ensureAlarm();
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'native:clearPreviews' && sender.url === chrome.runtime.getURL('options/options.html')) {
+    nativePanel.invalidatePreviews();
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg?.type === 'debug:log' && sender.id === chrome.runtime.id) {
     appendLog(msg.entry);
     return false;
@@ -1146,10 +1295,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 chrome.runtime.onStartup.addListener(() => {
   withState((l) => l);
+  scheduleNativeWarm();
 });
 chrome.runtime.onInstalled.addListener(() => {
   withState((l) => l);
   injectKeywatchIntoOpenTabs();
+  scheduleNativeWarm();
 });
 
 /**

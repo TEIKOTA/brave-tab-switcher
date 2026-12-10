@@ -25,6 +25,9 @@ const RELEASE_GRACE_MS = 120;
  *  overlay では親ページが iframe.focus() を呼んだ瞬間などに一瞬だけ blur → focus が起きるため、
  *  blur だけで閉じると開いた直後に消えてしまう（2026-12-05 のログで確認） */
 const BLUR_GRACE_MS = 150;
+// Shift 単独の keydown は OS が繰り返し送らないため、一覧側でリピートする。
+const SHIFT_REPEAT_DELAY_MS = 500;
+const SHIFT_REPEAT_INTERVAL_MS = 50;
 
 const mode = new URLSearchParams(location.search).get('mode') === 'overlay' ? 'overlay' : 'window';
 const nonce = location.hash.slice(1);
@@ -41,6 +44,8 @@ let settings = { confirmOnRelease: true };
 let lastCycle = null;
 let gesture = initialGesture(); // Shift で戻した直後の「前へ」を吸収するための状態
 let confirmTimer = null;
+let fromCtrl = false;
+let shiftRepeatTimer = null;
 let closing = false;
 /** 先読みで見えないまま待っている */
 let hidden = false;
@@ -135,6 +140,7 @@ function columns() {
 }
 
 function doCycle(delta, source) {
+  stopShiftRepeat();
   const now = performance.now();
   if (isDuplicateCycle(lastCycle, source, now)) {
     dlog('cycle: 重複として無視', { delta, source });
@@ -149,13 +155,31 @@ function doCycle(delta, source) {
 }
 
 /** Shift を単独で押した → 1 つ戻る（修飾キーを押したままの操作。UI が出ている間だけ） */
-function shiftBack(repeat, source) {
+function shiftBack(repeat, source, modifierHeld) {
   const g = applyShiftDown(gesture, { repeat });
   gesture = g.gesture;
   dlog('shift: 1 つ戻る', { applied: g.delta, source, selected });
   if (g.delta === 0) return;
   cancelPendingConfirm();
   move(g.delta);
+  if (!modifierHeld || !loaded || hidden || closing) return;
+  stopShiftRepeat();
+  shiftRepeatTimer = setTimeout(repeatShiftBack, SHIFT_REPEAT_DELAY_MS);
+}
+
+function repeatShiftBack() {
+  move(-1);
+  shiftRepeatTimer = setTimeout(repeatShiftBack, SHIFT_REPEAT_INTERVAL_MS);
+}
+
+function stopShiftRepeat() {
+  clearTimeout(shiftRepeatTimer);
+  shiftRepeatTimer = null;
+}
+
+function releaseShift() {
+  stopShiftRepeat();
+  gesture = applyShiftUp().gesture;
 }
 
 function move(delta) {
@@ -173,8 +197,10 @@ function cancelPendingConfirm() {
 }
 
 function scheduleReleaseConfirm() {
+  stopShiftRepeat();
   dlog('release: 確定を予約', { confirmOnRelease: settings.confirmOnRelease, items: items.length, loaded });
   if (!settings.confirmOnRelease || items.length === 0) return;
+  if (fromCtrl && confirmTimer != null) return;
   cancelPendingConfirm();
   confirmTimer = setTimeout(confirm, RELEASE_GRACE_MS);
 }
@@ -184,6 +210,7 @@ function closeUi(reason = 'unknown') {
   if (closing) return;
   dlog('closeUi', { reason });
   closing = true;
+  stopShiftRepeat();
   // service worker に「この回は終わった」と伝える（ページ側の見張りも止める）
   chrome.runtime.sendMessage({ type: 'switcherClosed', nonce }).catch(() => {});
   if (mode === 'overlay') {
@@ -270,6 +297,7 @@ async function load() {
 function activate(state) {
   hidden = false;
   pendingReveal = null;
+  fromCtrl = Boolean(state.fromCtrl);
   if (state.gesture) gesture = state.gesture;
   select(cycle(initialIndex(items.length, state.reverse), items.length, (state.extra || 0) + pendingDelta));
   pendingDelta = 0;
@@ -290,13 +318,15 @@ document.addEventListener(
   (e) => {
     dlog('keydown', keyInfo(e));
     if (e.isComposing) return;
+    // Karabiner が Ctrl 解放を伝える Cmd+Shift+9 の修飾キーで選択を動かさない。
+    if (fromCtrl && e.key === 'Shift' && !e.ctrlKey) return;
     if (e.key === 'Shift') {
-      shiftBack(e.repeat, 'key');
+      shiftBack(e.repeat, 'key', e.ctrlKey || e.altKey);
       return;
     }
     if (isModifierKey(e.key)) {
       // 修飾キーが押し直された → 直前の「離した」は Karabiner 由来の一瞬の離しとみなす
-      cancelPendingConfirm();
+      if (!fromCtrl || e.key === 'Control') cancelPendingConfirm();
       return;
     }
     // ショートカット（既定 ⌥Q / ⌥⇧Q）。e.key は「œ」になるので物理キーの code で見る
@@ -334,8 +364,8 @@ document.addEventListener(
   'keyup',
   (e) => {
     dlog('keyup', keyInfo(e));
-    if (e.key === 'Shift') gesture = applyShiftUp().gesture;
-    else if (isReleaseToConfirm(e)) scheduleReleaseConfirm();
+    if (e.key === 'Shift') releaseShift();
+    else if (fromCtrl ? e.key === 'Control' && !e.ctrlKey : isReleaseToConfirm(e)) scheduleReleaseConfirm();
   },
   true,
 );
@@ -363,10 +393,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       doCycle(ev.delta, 'page');
       break;
     case 'shiftDown':
-      shiftBack(ev.repeat, 'page');
+      shiftBack(ev.repeat, 'page', ev.modifierHeld);
       break;
     case 'shiftUp':
-      gesture = applyShiftUp().gesture;
+      releaseShift();
       break;
     case 'modDown':
       cancelPendingConfirm();
@@ -389,6 +419,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // overlay は iframe にフォーカスが移ってから blur が起きるので、開いた直後に閉じることはない
 window.addEventListener('focus', () => dlog('window focus'));
 window.addEventListener('blur', () => {
+  stopShiftRepeat();
   dlog('window blur');
   setTimeout(() => {
     if (document.hasFocus()) dlog('blur は一時的だったので閉じない');
@@ -400,6 +431,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('pagehide', () => {
+  stopShiftRepeat();
   objectUrls.forEach((u) => URL.revokeObjectURL(u));
   chrome.runtime.sendMessage({ type: 'switcherClosed', nonce }).catch(() => {});
 });

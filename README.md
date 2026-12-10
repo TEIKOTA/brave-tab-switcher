@@ -1,4 +1,4 @@
-# brave-tab-switcher（試作）
+# brave-tab-switcher
 
 Brave（Chromium 系）向けの、プレビュー画像つきタブ切り替え拡張機能（Manifest V3）です。
 macOS の AltTab や Dia ブラウザのように、**最近使った順（MRU）** に並んだタブをサムネイル付きで**画面中央**に一覧し、選んで切り替えます。
@@ -12,7 +12,7 @@ macOS の AltTab や Dia ブラウザのように、**最近使った順（MRU�
   <img alt="ページの中央に、最近使った順のタブがサムネイル付きで並んだ一覧" src="docs/screenshot-light.png">
 </picture>
 
-スクリーンショットは架空のタブ（example ドメイン）で描いたものです。本物の一覧の HTML・CSS・JS に、偽のタブ一覧とサムネイルを渡してヘッドレスの Chrome で撮っています（`npm run screenshot`、`scripts/screenshot/`）。
+スクリーンショットは、ブラウザ内の一覧を架空のタブとサムネイルで描いたものです（`npm run screenshot`、`scripts/screenshot/`）。macOS の補助アプリを入れると、通常ページでも内部ページでも枠なしのパネルを使います。
 
 ## ファイル構成
 
@@ -36,9 +36,14 @@ extension/               ← Brave に読み込むのはこのフォルダ
     url.js               URL の正規化・撮影／差し込み可否の判定（純粋関数）
     settings.js          設定の既定値と検証
     thumb-store.js       IndexedDB への保存
+    native-panel.js      macOS 補助アプリとの通信とサムネイルの先読み
     debug.js             一時的なデバッグログ（DEBUG で切り替え）
+native-panel/
+  PanelHost.swift        macOS パネル本体
+  install.sh             補助アプリのビルドと Native Messaging への登録
 karabiner/
   brave-ctrl-tab.json         Karabiner-Elements の例（推奨: Ctrl+Tab → Ctrl+Q）
+  brave-ctrl-signals.json     左 Ctrl の押下と解放を Brave に伝えるルール
   brave-ctrl-tab-option.json  代替案（Ctrl+Tab → Option+Q）
 test/                    node --test のテスト
 scripts/screenshot/      README のスクリーンショットを作る（架空のタブで描く）
@@ -51,9 +56,20 @@ docs/                    スクリーンショット
 2. 右上の「デベロッパーモード」をオンにする
 3. 「パッケージ化されていない拡張機能を読み込む」を押し、このリポジトリの **`extension/` フォルダ** を選ぶ
    （すでに読み込んでいる場合は拡張カードの再読み込みボタン）
-4. `brave://extensions/shortcuts` で、「タブ切り替えを開く／次のタブへ」が `⌥Q`（Option+Q）になっているか確認する
-   （他の拡張と衝突していると未設定になります。その場合はここで割り当ててください）
-5. いくつかのタブを順に表示してから `⌥Q` を押す（ツールバーの拡張ボタンを押しても開きます）
+4. `Ctrl+Tab` で使う場合は下の「Karabiner-Elements で Ctrl+Tab に割り当てる」を参照。 `⌥Q` で使う場合は `brave://extensions/shortcuts` で「タブ切り替えを開く／次のタブへ」に手動で割り当てる
+5. いくつかのタブを順に表示してからショートカットを押す。ツールバーの拡張ボタンでも開けます
+
+### macOS のパネルを使う
+
+Swift を含む Xcode Command Line Tools と Python 3 が使える状態で、リポジトリのルートから実行します。
+
+```sh
+bash native-panel/install.sh
+```
+
+読み込んだ `extension/` と同じ場所のスクリプトを実行してください。補助アプリをビルドし、その拡張 ID だけが起動できるようユーザー単位で登録します。Brave が参照する登録先は `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` です。インストール後は Brave で拡張を再読み込みします。
+
+パネルには最大5列のサムネイルが並びます。Brave の起動時やフォーカスが戻ったときに、最近のタブの保存済み画像を先読みします。拡張の設定で「macOS の透明パネルを使う」を切り替えられます。補助アプリに接続できない場合は、ページ内のオーバーレイまたは別ウィンドウが表示されます。
 
 最初は、読み込み後に一度も表示していないタブにはサムネイルがありません（favicon とタイトルで表示）。
 タブを表示するたびに撮影されて溜まっていきます。
@@ -82,7 +98,8 @@ service worker のログはカードの「Service Worker」リンクから DevTo
 | `Esc` / 周りの暗い部分をクリック | 閉じる |
 
 開いた直後は 2 番目（＝直前に使っていたタブ）が選ばれています。
-既定では全ウィンドウのタブが対象です。別ウィンドウのタブを選ぶとそのウィンドウが前面に来ます（設定で「いまのウィンドウだけ」にもできます）。
+一覧とショートカットの切り替え対象は、操作を始めたウィンドウのタブです。
+上の表にはブラウザ内の一覧で使える操作も含みます。macOS パネルでは `Ctrl+Tab`、`Ctrl` を押しながらの `Shift`、`Ctrl` の解放、カードのクリックが使えます。
 
 設定は拡張の「詳細」→「拡張機能のオプション」から開けます。
 
@@ -131,13 +148,13 @@ service worker のログはカードの「Service Worker」リンクから DevTo
   既知の限界: ページの処理の遅れが「離してから次に押すまで」より長いと、2 回目のショートカットが届いた時点で 1 回目を離したことを誰も知らないので、「押したまま 2 回押した」として一覧を出します（選択は 1 つ先。離せば確定し、一覧は残りません）。
   既知の限界: 起動待ちに、押下の間隔より遅い通知と 1 秒に 11 回ほどの連打が重なると、届いた通知より押下が多くなり、どの押下の通知か時刻からは決められません（人の手では起きない速さ）。
 
-## 見た目（AltTab に寄せた）
+## ブラウザ内の一覧の見た目
 
 - ほぼ不透明（95%）のパネル。後ろのページはぼかし（ページ側の iframe に `backdrop-filter`）、ページ全体は暗くしません。明暗は OS の設定に合わせます。
 - パネルはタブの数に合わせて縮みます（AltTab と同じ）。iframe は最初に最大の大きさ（`min(1400px, 94vw)` × `min(860px, 88vh)`）で差し込み、一覧が列数と行数を計算して `overlay:resize` で縮めさせてから描きます（大きいまま一瞬見えないように）。入りきらなければ縦にスクロールします。
 - 各項目は大きめのサムネイル（幅 200px）の下にファビコンとタイトル。選んでいる項目は角丸のハイライトで示します。URL は項目にマウスを載せたときのツールチップに出します。
 
-## UI 方式の選択（必ず画面中央に出す）
+## 補助アプリを使わない場合の表示方式
 
 | 方式 | 開く速さ | チラつき | フォーカス | フルスクリーン時 | 離して確定 | 使えるページ |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -180,7 +197,7 @@ service worker のログはカードの「Service Worker」リンクから DevTo
 `chrome.commands` には Tab キーを割り当てられず、`Ctrl+Tab` はブラウザが予約しているので拡張からは奪えません。
 そこで、**Brave が前面にあるときだけ** Karabiner-Elements で `Ctrl+Tab` をこの拡張のショートカットに付け替えます。
 目指す操作は「Ctrl を押したまま Tab で次へ、Shift を押すたびに前へ、Ctrl を離して確定」です。
-Shift 単独は Karabiner で付け替えずにそのまま Brave に届けば足ります。
+通常ページと内部ページの両方で同じ操作をする場合は、[`karabiner/brave-ctrl-tab.json`](karabiner/brave-ctrl-tab.json) と [`karabiner/brave-ctrl-signals.json`](karabiner/brave-ctrl-signals.json) の2つのルールを Karabiner-Elements で有効にします。後者は左 Ctrl の押下を `⌘⇧8`、解放を `⌘⇧9` で Brave に伝えます。 `brave://extensions/shortcuts` で、拡張の「Ctrl 押下の通知」と「Ctrl 解放の通知」にそれぞれ割り当てられていることを確認してください。
 
 ### 推奨: Ctrl+Tab → Ctrl+Q（修飾キーを Ctrl のまま変えない）
 
@@ -224,7 +241,7 @@ Karabiner は、ルールの `from` の必須修飾キー（ここでは Ctrl）
 
 ### 代替案: Ctrl+Tab → Option+Q
 
-既定のショートカット `⌥Q` のまま使いたい場合は [`karabiner/brave-ctrl-tab-option.json`](karabiner/brave-ctrl-tab-option.json)（`to` が `left_option`）を使います。
+`⌥Q` を割り当てて使う場合は [`karabiner/brave-ctrl-tab-option.json`](karabiner/brave-ctrl-tab-option.json)（`to` が `left_option`）も選べます。内部ページの Ctrl 通知を使う場合は `⌃Q` への割り当てが必要です。
 拡張側は「Ctrl / Option / Cmd が全部離れたときだけ確定」「120ms の猶予中に修飾キーが押し直されたら取り消し」で、この場合も動くように作っています。
 ただし Karabiner が Tab を離した後に Ctrl を押し直したことにするかは未確認です。Ctrl を押したまま Tab を 1 回離しただけで確定してしまう場合は、推奨の方を使ってください。
 
@@ -324,6 +341,7 @@ Tab Thumbnails も、検索結果に出たストアの説明では「タブを�
 | `<all_urls>`（host_permissions） | `captureVisibleTab`、オーバーレイの差し込み、キーの見張り（content_scripts） |
 | `scripting` | 開くときにオーバーレイの content script を差し込む |
 | `activeTab` | ショートカット／ボタンで起動した直後に `brave://` などの内部ページも撮る |
+| `nativeMessaging` | macOS の補助アプリにタブ一覧やサムネイルを渡す |
 | `alarms` | サムネイルの定期更新 |
 | `idle` | 画面ロック中は定期更新しない |
 | `storage` | MRU・設定・UI の状態の保存 |
@@ -394,8 +412,8 @@ popup.js の DOM 部分、overlay.js、IndexedDB は自動テストしていま�
 ## 未確認の点・妥協した点
 
 - 実ブラウザでは作者の環境（Brave・macOS）でしか確かめていません（上の項目を参照）。
-- 内部ページでは別ウィンドウになるため、開くのが通常ページより遅く、ウィンドウのアニメーションが入ります。macOS のフルスクリーン中にどこへ出るかは未確認です。
-- 内部ページ（`brave://` など）では離したことを知る手段が無いので、表示の遅延と「一覧を出さずに直前のタブへ」は働きません。遅延なしで別ウィンドウを出し、出る前に離すと開いたまま残ります。
+- 内部ページ（`brave://` など）では、Ctrl を押したまま一覧を開くために Karabiner の通知ルールが必要です。通知が届かない場合、既定の設定では一覧を出さず直前のタブに切り替わります。
+- macOS パネルは Brave のフォーカスを維持します。内部ページから開いたときは Esc や矢印キーをパネルへ渡せません。フルスクリーンでの実画面の表示位置は未確認です。
 - 拡張を入れる（再読み込みする）ときに見張りを差し込めなかったタブ（休止中だったタブなど）では、最初の 1 回だけ「ショートカットより前に離した」ことが分からず、一覧が出て残ることがあります。
 - service worker が止まっていて起動に時間がかかった直後に、1 回目の「押して離す」と 2 回目の押し始めがその起動時間より速く済んだ場合は、回の区別がつかず一覧が出ることがあります（起動中の 1 回目だけ）。
 - アドレスバーなどブラウザの UI にフォーカスがあるときは、離したことが分からず、遅延の後に一覧が出ます。
